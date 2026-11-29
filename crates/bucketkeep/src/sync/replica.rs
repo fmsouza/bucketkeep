@@ -14,6 +14,7 @@ use super::clients::ClientInfo;
 use super::conflict::{self, Policy, Resolution};
 use super::envelope::{EncryptionKey, Keys};
 use super::fold::{Conflict, State, equivalent};
+use super::ids::IMPORTED_REV_BASE;
 use super::oplog::OpLog;
 use super::record::is_hash;
 use super::snapshot::Snapshot;
@@ -1064,7 +1065,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     /// Store content (inline or as blobs) on `r`.
-    fn attach_content(&mut self, r: &mut Revision, data: &[u8]) -> Result<()> {
+    pub(super) fn attach_content(&mut self, r: &mut Revision, data: &[u8]) -> Result<()> {
         r.size = data.len() as u64;
         r.content_hash = Some(self.content_id(data));
         if data.len() <= self.opts.inline_max {
@@ -1522,8 +1523,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             self.observe(&commit, report);
             if own {
                 self.local.next_seq = self.local.next_seq.max(seq.saturating_add(1));
-                for r in &commit.revisions {
-                    if let Ok((_, _, n)) = r.rev.parts() {
+                for r in commit.revisions.iter().filter(|r| r.client == self.client) {
+                    if let Ok((_, _, n)) = r.rev.parts()
+                        && n < IMPORTED_REV_BASE
+                    {
                         self.local.next_rev = self.local.next_rev.max(n.saturating_add(1));
                     }
                 }
@@ -1575,6 +1578,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         for r in &s.revisions {
             if r.client == self.client
                 && let Ok((_, _, n)) = r.rev.parts()
+                && n < IMPORTED_REV_BASE
             {
                 self.local.next_rev = self.local.next_rev.max(n.saturating_add(1));
             }
@@ -1780,17 +1784,25 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         self.save()
     }
 
-    /// Pull, then write staged changes as journal commits.
-    pub fn push(&mut self) -> Result<SyncReport> {
-        let mut report = self.pull()?;
-        let marked = !self.staged_chunks().is_empty();
+    /// Write every staged change as journal commits, without pulling first. Returns how many
+    /// commits were written.
+    pub(super) fn write_pending(&mut self) -> Result<usize> {
+        let mut written = 0;
         while self.local.outbox.is_some() || !self.local.pending.is_empty() {
             if self.local.outbox.is_none() {
                 self.freeze()?;
             }
             self.write_outbox()?;
-            report.pushed += 1;
+            written += 1;
         }
+        Ok(written)
+    }
+
+    /// Pull, then write staged changes as journal commits.
+    pub fn push(&mut self) -> Result<SyncReport> {
+        let mut report = self.pull()?;
+        let marked = !self.staged_chunks().is_empty();
+        report.pushed += self.write_pending()?;
         if marked {
             let key = self.staged_key(&self.client.clone());
             self.s3.delete_object(&key, None)?;

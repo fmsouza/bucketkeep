@@ -36,6 +36,10 @@ impl fmt::Display for ClientId {
     }
 }
 
+/// Revision numbers at or above this belong to imported history (see `Replica::import`): the
+/// number is derived from the entry, not counted, and must not move a replica's own counter.
+pub(super) const IMPORTED_REV_BASE: u64 = 1 << 52;
+
 /// A revision id, `<hlc>-<client>-<n>`: unique without randomness, because each client numbers
 /// its own revisions.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

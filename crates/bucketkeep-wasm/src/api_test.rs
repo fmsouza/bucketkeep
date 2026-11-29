@@ -642,6 +642,67 @@ fn reports_cursor_expired_when_the_feed_no_longer_reaches_the_cursor() {
 }
 
 #[test]
+fn imports_history_once_when_entries_carry_original_clients() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    let b = open(&mut api, "b", "");
+    let one = base64::encode(b"one");
+    let entries = format!(
+        r#"[{{"path":"h/1","data_b64":"{one}","client":"phone","hlc_ms":1700000000000}},
+            {{"path":"h/1","kind":"tombstone","client":"laptop","hlc_ms":1700000001000}},
+            {{"path":"h/2","data_b64":"{one}","client":"phone","hlc_ms":1700000002000,"mtime_ms":5}}]"#
+    );
+    let args = |h: u64| format!(r#"{{"handle":{h},"id":"legacy","entries":{entries}}}"#);
+    // Act
+    let first = call(&mut api, "replica.import", &args(a));
+    let again = call(&mut api, "replica.import", &args(b));
+    let status = call(
+        &mut api,
+        "replica.import_status",
+        &format!(r#"{{"handle":{b},"id":"legacy"}}"#),
+    );
+    ok(&call(
+        &mut api,
+        "replica.sync",
+        &format!(r#"{{"handle":{b}}}"#),
+    ));
+    let history = call(
+        &mut api,
+        "replica.history",
+        &format!(r#"{{"handle":{b},"path":"h/1"}}"#),
+    );
+    let bad = call(
+        &mut api,
+        "replica.import",
+        &format!(r#"{{"handle":{a},"id":"x","entries":[{{"path":"p","client":"c"}}]}}"#),
+    );
+    // Assert
+    let report = ok(&first);
+    assert_eq!(
+        report.get("outcome").and_then(Value::as_str),
+        Some("imported")
+    );
+    assert_eq!(report.get("imported").and_then(Value::as_u64), Some(3));
+    assert_eq!(
+        ok(&again).get("outcome").and_then(Value::as_str),
+        Some("already_done")
+    );
+    assert_eq!(
+        ok(&status).get("state").and_then(Value::as_str),
+        Some("done")
+    );
+    let clients: Vec<&str> = ok(&history)
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.get("client").and_then(Value::as_str))
+        .collect();
+    assert_eq!(clients, ["laptop", "phone"]);
+    assert_eq!(err_kind(&bad), "invalid_input");
+}
+
+#[test]
 fn rejects_open_when_client_info_has_no_name() {
     // Arrange
     let (mut api, _) = api();

@@ -65,7 +65,20 @@ one.
 
 `Replica::batch` and `put_many` stage any number of changes with one save and one staged-chunk
 marker. `Replica::stage` (internal) takes ready-made revisions with any client and clock, which
-is the hook a history import builds on.
+is the hook the history import builds on.
+
+## History import
+
+`Replica::import` (`sync/import.rs`) streams an old system's history in through that hook: each
+entry becomes a revision with its original client and clock, staged inside a batch and pushed as
+one commit per 10 000 revisions (or 16 MiB of inline content), so progress is durable and a retry
+resumes. The commits sit in the importer's own journal (no replica writes another's), marked
+`"imported":true`, which is the only case where a commit may hold another client's revisions.
+Revision numbers are derived from the entry, so the same entry is the same revision whoever
+imports it. `imports/<id>.json` makes it once-only: created with `If-None-Match`, leased for
+ten minutes and renewed while working, taken over with `If-Match` after a crash, then marked done.
+Compaction and GC only look under `journal/`, `snapshots/`, `staged/` and `blobs/`, so they leave
+`imports/` alone.
 
 What still costs memory proportional to the paths: the folded `State` holds every revision ever
 seen, with indexes by head and by path (a revision id is stored in four places), and a replica
