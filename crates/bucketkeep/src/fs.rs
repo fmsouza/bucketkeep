@@ -377,6 +377,11 @@ impl<T: Transport, S: StateStore> Applier<'_, T, S> {
             Ok(f) => f,
             Err(why) => return self.skip(at, why),
         };
+        // The plan saw nothing local at a path that is not in the base, so anything there now is
+        // a differently-cased sibling on a case-insensitive disk, or was written since the scan.
+        if self.base.get(at).is_none() && fs::symlink_metadata(&full).is_ok() {
+            return self.skip(at, "another local file already has this name");
+        }
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|err| io("create directory", &err))?;
         }

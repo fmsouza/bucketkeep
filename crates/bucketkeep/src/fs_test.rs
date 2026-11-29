@@ -312,3 +312,51 @@ fn syncs_permission_bits_when_mode_changes() {
         & 0o7777;
     assert_eq!(mode, 0o750);
 }
+
+#[test]
+fn keeps_both_remote_files_when_names_differ_only_in_case() {
+    // Arrange
+    let net = net();
+    let two = tree("case-2");
+    let mut a = replica(&net, "a");
+    a.put("Readme.txt", b"upper", crate::sync::PutOptions::default())
+        .unwrap();
+    a.put("readme.txt", b"lower", crate::sync::PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let mut b = replica(&net, "b");
+    let mut base = BaseIndex::default();
+    // Act
+    sync_tree(&two, &mut b, &mut base).unwrap();
+    net.clock.advance(1_000);
+    sync_tree(&two, &mut b, &mut base).unwrap();
+    // Assert
+    a.sync().unwrap();
+    let live: Vec<String> = a.list("").into_iter().map(|e| e.path.to_string()).collect();
+    assert_eq!(live, ["Readme.txt", "readme.txt"]);
+}
+
+#[test]
+fn leaves_local_file_alone_when_a_new_download_would_replace_it() {
+    // Arrange
+    let net = net();
+    let two = tree("race-2");
+    let mut a = replica(&net, "a");
+    a.put("n.txt", b"remote", crate::sync::PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let mut b = replica(&net, "b");
+    b.sync().unwrap();
+    let mut base = BaseIndex::default();
+    let plan = b.reconcile(&scan(&two, &base).unwrap().entries, &base);
+    write(&two, "n.txt", b"local, written after the scan");
+    // Act
+    let report = apply(&two, &plan, &mut b, &mut base).unwrap();
+    // Assert
+    assert_eq!(
+        fs::read(two.join("n.txt")).unwrap(),
+        b"local, written after the scan"
+    );
+    assert!(report.skipped.iter().any(|(p, _)| p.as_str() == "n.txt"));
+    assert!(base.get(&LogicalPath::new("n.txt").unwrap()).is_none());
+}
