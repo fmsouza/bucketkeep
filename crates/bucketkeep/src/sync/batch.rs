@@ -3,7 +3,7 @@
 use crate::Result;
 use crate::http::Transport;
 
-use super::{LogicalPath, PutOptions, Replica, RevId, StateStore};
+use super::{LogicalPath, Origin, PutOptions, Replica, RevId, StateStore};
 
 /// What a running batch has deferred.
 #[derive(Debug, Default)]
@@ -64,7 +64,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// deferring its saves until the next batch.
     pub fn batch<R>(&mut self, f: impl FnOnce(&mut Batch<'_, T, S>) -> Result<R>) -> Result<R> {
         self.batch = Some(BatchState::default());
+        // One feed append for the whole batch, not one per staged call.
+        let owned = self.begin_batch();
         let out = f(&mut Batch { replica: self });
+        self.end_batch(owned, Origin::Local);
         let done = self.batch.take().unwrap_or_default();
         let marked = if done.chunks_dirty {
             self.write_staged_marker(&[])

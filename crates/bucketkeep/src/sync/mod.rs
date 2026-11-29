@@ -20,6 +20,7 @@ mod testkit;
 pub use conflict::{Policy, Resolution, conflict_copy_name};
 pub use fold::{Conflict, State};
 pub mod batch;
+pub mod changes;
 pub mod clients;
 pub mod namespace;
 mod persist;
@@ -27,6 +28,7 @@ pub mod replica;
 pub mod state;
 
 pub use batch::Batch;
+pub use changes::{Change, ChangeKind, Cursor, Origin};
 pub use clients::{ClientInfo, ClientRecord};
 pub use namespace::namespaces;
 pub use replica::{Choice, Entry, PutOptions, Replica, ReplicaOptions, SyncReport};
