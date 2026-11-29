@@ -31,7 +31,7 @@ export default defineRule({
     const name = ctx.text(m.name) ?? '';
     if (PUBLIC_NAMES.has(name) || !SECRET_NAME_RE.test(name)) return;
     const ty = (ctx.text(m.ty) ?? '').replace(/\s+/g, '');
-    if (/^(?:Option<)?(?:crate::|bucketkeep::)?(?:secret::)?Secret>?$/.test(ty)) return;
+    if (/^(?:Option<)?(?:&(?:'\w+)?)?(?:crate::|bucketkeep::)?(?:secret::)?Secret>?$/.test(ty)) return;
     ctx.report(m.field, { message: `field \`${name}: ${ty}\` holds a secret but is not \`Secret\`` });
   },
 });

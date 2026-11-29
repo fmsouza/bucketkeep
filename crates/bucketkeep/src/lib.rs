@@ -10,6 +10,7 @@ mod error;
 pub mod http;
 pub mod json;
 mod secret;
+pub mod sigv4;
 pub mod time;
 pub mod xml;
 
