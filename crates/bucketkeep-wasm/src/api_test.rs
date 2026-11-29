@@ -1,0 +1,404 @@
+use std::sync::Arc;
+
+use bucketkeep::encoding::base64;
+use bucketkeep::http::Transport;
+use bucketkeep::json::{self, Value};
+use bucketkeep::testing::MemoryS3;
+use bucketkeep::time::{Clock, FixedClock};
+
+use super::*;
+
+const T0: u64 = 1_764_400_000_000;
+
+struct FakeHost {
+    server: MemoryS3,
+    clock: Arc<FixedClock>,
+}
+
+impl Host for FakeHost {
+    fn transport(&self) -> Box<dyn Transport> {
+        Box::new(self.server.clone())
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+}
+
+fn api() -> (Api, MemoryS3) {
+    let clock = Arc::new(FixedClock::new(T0));
+    let server = MemoryS3::new(clock.clone());
+    server.add_credentials("ak", "sk-very-secret");
+    server.create_bucket("bkt");
+    (
+        Api::new(Box::new(FakeHost {
+            server: server.clone(),
+            clock,
+        })),
+        server,
+    )
+}
+
+fn config(client: &str) -> String {
+    format!(
+        r#"{{"client_id":"{client}","endpoint":"http://127.0.0.1:9000","bucket":"bkt","access_key_id":"ak","secret_access_key":"sk-very-secret"}}"#
+    )
+}
+
+fn call(api: &mut Api, op: &str, args: &str) -> Value {
+    let out = api.call(format!(r#"{{"op":"{op}","args":{args}}}"#).as_bytes());
+    json::parse(&String::from_utf8(out).unwrap()).unwrap()
+}
+
+fn ok(v: &Value) -> &Value {
+    assert_eq!(
+        v.get("ok").and_then(Value::as_bool),
+        Some(true),
+        "{}",
+        v.to_json()
+    );
+    v.get("result").unwrap()
+}
+
+fn err_kind(v: &Value) -> &str {
+    assert_eq!(
+        v.get("ok").and_then(Value::as_bool),
+        Some(false),
+        "{}",
+        v.to_json()
+    );
+    v.get("error")
+        .and_then(|e| e.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap()
+}
+
+fn open(api: &mut Api, client: &str, extra: &str) -> u64 {
+    let v = call(
+        api,
+        "replica.open",
+        &format!(r#"{{"config":{}{extra}}}"#, config(client)),
+    );
+    ok(&v).get("handle").and_then(Value::as_u64).unwrap()
+}
+
+#[test]
+fn reports_version_when_asked() {
+    // Arrange
+    let (mut api, _) = api();
+    // Act
+    let v = call(&mut api, "version", "{}");
+    // Assert
+    assert_eq!(
+        ok(&v).get("version").and_then(Value::as_str),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
+fn returns_error_when_request_is_malformed() {
+    // Arrange
+    let (mut api, _) = api();
+    // Act
+    let not_json = json::parse(&String::from_utf8(api.call(b"{nope")).unwrap()).unwrap();
+    let unknown = call(&mut api, "replica.fly", "{}");
+    let missing = call(&mut api, "replica.get", "{}");
+    // Assert
+    assert_eq!(err_kind(&not_json), "parse");
+    assert_eq!(err_kind(&unknown), "invalid_input");
+    assert_eq!(err_kind(&missing), "invalid_input");
+}
+
+#[test]
+fn signs_request_without_host_when_s3_prepare_is_called() {
+    // Arrange
+    let (mut api, server) = api();
+    let args = format!(
+        r#"{{"config":{},"now_ms":{T0},"request":{{"method":"PUT","key":"a b.txt","query":[],"headers":[["content-type","text/plain"]],"body_b64":"{}"}}}}"#,
+        config("c"),
+        base64::encode(b"hi")
+    );
+    // Act
+    let v = call(&mut api, "s3.prepare", &args);
+    // Assert
+    let r = ok(&v);
+    assert_eq!(r.get("method").and_then(Value::as_str), Some("PUT"));
+    assert_eq!(
+        r.get("url").and_then(Value::as_str),
+        Some("http://127.0.0.1:9000/bkt/a%20b.txt")
+    );
+    let headers = r.get("headers").and_then(Value::as_array).unwrap();
+    let names: Vec<&str> = headers
+        .iter()
+        .filter_map(|h| h.as_array()?.first()?.as_str())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case("authorization")),
+        "{names:?}"
+    );
+    assert!(server.requests().is_empty());
+    assert!(!v.to_json().contains("sk-very-secret"));
+}
+
+#[test]
+fn maps_service_error_when_s3_parse_reads_error_body() {
+    // Arrange
+    let (mut api, _) = api();
+    let body = base64::encode(b"<Error><Code>NoSuchBucket</Code><Message>gone</Message></Error>");
+    let args = format!(r#"{{"response":{{"status":404,"headers":[],"body_b64":"{body}"}}}}"#);
+    let good = format!(
+        r#"{{"response":{{"status":200,"headers":[["etag","\"x\""]],"body_b64":"{}"}}}}"#,
+        base64::encode(b"ok")
+    );
+    // Act
+    let bad = call(&mut api, "s3.parse", &args);
+    let fine = call(&mut api, "s3.parse", &good);
+    // Assert
+    assert_eq!(err_kind(&bad), "not_found");
+    assert_eq!(ok(&fine).get("status").and_then(Value::as_u64), Some(200));
+}
+
+#[test]
+fn round_trips_file_when_two_replicas_sync() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    let b = open(&mut api, "b", "");
+    let data = base64::encode(b"hello wasm");
+    // Act
+    ok(&call(
+        &mut api,
+        "replica.put",
+        &format!(r#"{{"handle":{a},"path":"notes/a.md","data_b64":"{data}"}}"#),
+    ));
+    let report = call(&mut api, "replica.sync", &format!(r#"{{"handle":{a}}}"#));
+    ok(&call(
+        &mut api,
+        "replica.sync",
+        &format!(r#"{{"handle":{b}}}"#),
+    ));
+    let got = call(
+        &mut api,
+        "replica.get",
+        &format!(r#"{{"handle":{b},"path":"notes/a.md"}}"#),
+    );
+    // Assert
+    assert_eq!(ok(&report).get("pushed").and_then(Value::as_u64), Some(1));
+    assert_eq!(
+        ok(&got).get("data_b64").and_then(Value::as_str),
+        Some(data.as_str())
+    );
+}
+
+#[test]
+fn reopens_without_network_when_exported_state_is_imported() {
+    // Arrange
+    let (mut api, server) = api();
+    let a = open(&mut api, "a", "");
+    ok(&call(
+        &mut api,
+        "replica.put",
+        &format!(
+            r#"{{"handle":{a},"path":"p","data_b64":"{}"}}"#,
+            base64::encode(b"1")
+        ),
+    ));
+    ok(&call(
+        &mut api,
+        "replica.sync",
+        &format!(r#"{{"handle":{a}}}"#),
+    ));
+    let state = ok(&call(
+        &mut api,
+        "replica.export_state",
+        &format!(r#"{{"handle":{a}}}"#),
+    ))
+    .get("state_b64")
+    .and_then(Value::as_str)
+    .unwrap()
+    .to_string();
+    ok(&call(
+        &mut api,
+        "replica.close",
+        &format!(r#"{{"handle":{a}}}"#),
+    ));
+    // Act
+    let again = open(&mut api, "a", &format!(r#","state_b64":"{state}""#));
+    server.clear_requests();
+    let listed = call(
+        &mut api,
+        "replica.list",
+        &format!(r#"{{"handle":{again},"prefix":""}}"#),
+    );
+    // Assert
+    let entries = ok(&listed).as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].get("path").and_then(Value::as_str), Some("p"));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn rejects_handle_when_replica_was_closed() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    ok(&call(
+        &mut api,
+        "replica.close",
+        &format!(r#"{{"handle":{a}}}"#),
+    ));
+    // Act
+    let v = call(
+        &mut api,
+        "replica.stat",
+        &format!(r#"{{"handle":{a},"path":"p"}}"#),
+    );
+    // Assert
+    assert_eq!(err_kind(&v), "invalid_input");
+}
+
+#[test]
+fn restores_old_content_when_history_rev_is_restored() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    let put = |api: &mut Api, d: &[u8]| {
+        ok(&call(
+            api,
+            "replica.put",
+            &format!(
+                r#"{{"handle":{a},"path":"f","data_b64":"{}"}}"#,
+                base64::encode(d)
+            ),
+        ))
+        .get("rev")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string()
+    };
+    let first = put(&mut api, b"one");
+    put(&mut api, b"two");
+    let history = call(
+        &mut api,
+        "replica.history",
+        &format!(r#"{{"handle":{a},"path":"f"}}"#),
+    );
+    // Act
+    ok(&call(
+        &mut api,
+        "replica.restore",
+        &format!(r#"{{"handle":{a},"path":"f","rev":"{first}"}}"#),
+    ));
+    let got = call(
+        &mut api,
+        "replica.get",
+        &format!(r#"{{"handle":{a},"path":"f"}}"#),
+    );
+    // Assert
+    assert_eq!(ok(&history).as_array().unwrap().len(), 2);
+    assert_eq!(
+        ok(&got).get("data_b64").and_then(Value::as_str),
+        Some(base64::encode(b"one").as_str())
+    );
+}
+
+#[test]
+fn settles_conflict_when_manual_choice_is_sent() {
+    // Arrange
+    let (mut api, _) = api();
+    let manual = r#","options":{"policy":"manual"}"#;
+    let a = open(&mut api, "a", manual);
+    let b = open(&mut api, "b", manual);
+    for (h, d) in [(a, b"from a"), (b, b"from b")] {
+        ok(&call(
+            &mut api,
+            "replica.put",
+            &format!(
+                r#"{{"handle":{h},"path":"f","data_b64":"{}"}}"#,
+                base64::encode(d)
+            ),
+        ));
+        ok(&call(
+            &mut api,
+            "replica.sync",
+            &format!(r#"{{"handle":{h}}}"#),
+        ));
+    }
+    ok(&call(
+        &mut api,
+        "replica.sync",
+        &format!(r#"{{"handle":{a}}}"#),
+    ));
+    let conflicts = call(
+        &mut api,
+        "replica.conflicts",
+        &format!(r#"{{"handle":{a}}}"#),
+    );
+    let heads = ok(&conflicts).as_array().unwrap()[0]
+        .get("heads")
+        .and_then(Value::as_array)
+        .unwrap()
+        .to_vec();
+    let keep = heads[0].as_str().unwrap().to_string();
+    // Act
+    ok(&call(
+        &mut api,
+        "replica.resolve",
+        &format!(r#"{{"handle":{a},"path":"f","choice":{{"keep":"{keep}"}}}}"#),
+    ));
+    let after = call(
+        &mut api,
+        "replica.conflicts",
+        &format!(r#"{{"handle":{a}}}"#),
+    );
+    // Assert
+    assert_eq!(heads.len(), 2);
+    assert!(ok(&after).as_array().unwrap().is_empty());
+}
+
+#[test]
+fn hides_secret_when_open_fails() {
+    // Arrange
+    let (mut api, _) = api();
+    let args = r#"{"config":{"client_id":"bad id!","endpoint":"http://127.0.0.1:9000","bucket":"bkt","access_key_id":"ak","secret_access_key":"sk-very-secret"}}"#;
+    // Act
+    let v = call(&mut api, "replica.open", args);
+    // Assert
+    assert_eq!(err_kind(&v), "invalid_input");
+    assert!(!v.to_json().contains("sk-very-secret"));
+}
+
+#[test]
+fn round_trips_http_messages_when_host_bridge_encodes_them() {
+    // Arrange
+    let req = bucketkeep::http::HttpRequest::new(
+        bucketkeep::http::Method::Get,
+        bucketkeep::http::Url::parse("http://h/b/k?x=1").unwrap(),
+    )
+    .with_header("x-a", "1")
+    .with_body(b"b".to_vec());
+    let resp_json = format!(
+        r#"{{"status":201,"headers":[["etag","e"]],"body_b64":"{}"}}"#,
+        base64::encode(b"r")
+    );
+    // Act
+    let sent = json::parse(&request_to_json(&req)).unwrap();
+    let resp = response_from_json(resp_json.as_bytes()).unwrap();
+    let failed = response_from_json(br#"{"error":"connection refused"}"#);
+    // Assert
+    assert_eq!(
+        sent.get("url").and_then(Value::as_str),
+        Some("http://h/b/k?x=1")
+    );
+    assert_eq!(
+        sent.get("body_b64").and_then(Value::as_str),
+        Some(base64::encode(b"b").as_str())
+    );
+    assert_eq!(
+        (resp.status, resp.headers.get("etag"), resp.body.as_slice()),
+        (201, Some("e"), &b"r"[..])
+    );
+    assert!(matches!(failed, Err(bucketkeep::Error::Transport(_))));
+}

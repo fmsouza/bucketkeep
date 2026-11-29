@@ -418,8 +418,9 @@ impl<T: Transport> S3Client<T> {
         }
     }
 
-    /// Sign and send any request (the escape hatch to the whole S3 API).
-    pub fn raw(&mut self, raw: RawRequest) -> Result<HttpResponse> {
+    /// The unsigned HTTP request for `raw` (sign it with [`S3Client::prepare`]), for hosts that
+    /// move bytes themselves.
+    pub fn build_raw(&self, raw: &RawRequest) -> Result<HttpRequest> {
         let mut url = match &raw.key {
             Some(k) => {
                 validate_key(k)?;
@@ -427,11 +428,17 @@ impl<T: Transport> S3Client<T> {
             }
             None => self.bucket_url(),
         };
-        url.query = raw.query;
-        let mut req = HttpRequest::new(raw.method, url).with_body(raw.body);
+        url.query.clone_from(&raw.query);
+        let mut req = HttpRequest::new(raw.method, url).with_body(raw.body.clone());
         for (k, v) in &raw.headers {
             set_header(&mut req, k, v)?;
         }
+        Ok(req)
+    }
+
+    /// Sign and send any request (the escape hatch to the whole S3 API).
+    pub fn raw(&mut self, raw: RawRequest) -> Result<HttpResponse> {
+        let req = self.build_raw(&raw)?;
         let key = raw.key.unwrap_or_default();
         self.execute(Call::new("Raw", &key, req))
     }
@@ -684,5 +691,47 @@ mod tests {
         // Assert
         assert_eq!(resp.status, 200);
         assert!(String::from_utf8_lossy(&resp.body).contains("LocationConstraint"));
+    }
+
+    #[test]
+    fn builds_unsigned_request_when_raw_is_only_built() {
+        // Arrange
+        let (c, server, _) = client();
+        let raw = RawRequest {
+            method: Method::Put,
+            key: Some("a b.txt".into()),
+            query: vec![("tagging".into(), String::new())],
+            headers: vec![("x-amz-meta-k".into(), "v".into())],
+            body: b"<Tagging/>".to_vec(),
+        };
+        // Act
+        let req = c.build_raw(&raw).unwrap();
+        let signed = c.prepare(req.clone());
+        // Assert
+        assert_eq!(
+            req.url.to_string(),
+            "http://127.0.0.1:9000/bkt/a%20b.txt?tagging"
+        );
+        assert_eq!(req.headers.get("x-amz-meta-k"), Some("v"));
+        assert!(req.headers.get("authorization").is_none());
+        assert!(signed.headers.get("authorization").is_some());
+        assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn rejects_header_when_raw_value_holds_a_line_break() {
+        // Arrange
+        let (c, _, _) = client();
+        let raw = RawRequest {
+            method: Method::Get,
+            key: Some("k".into()),
+            query: Vec::new(),
+            headers: vec![("x-amz-meta-k".into(), "v\r\nevil: 1".into())],
+            body: Vec::new(),
+        };
+        // Act
+        let out = c.build_raw(&raw);
+        // Assert
+        assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
     }
 }
