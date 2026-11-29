@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::s3::{Config, Credentials, S3Client};
-use crate::sync::{BaseIndex, MemoryStateStore, PutOptions, Replica, ReplicaOptions};
+use crate::sync::{BaseIndex, MemoryStateStore, Replica, ReplicaOptions};
 use crate::testing::MemoryS3;
 use crate::time::FixedClock;
 
@@ -224,7 +224,8 @@ fn refuses_download_when_parent_is_a_symlink_out_of_the_tree() {
     let net = net();
     let (two, outside) = (tree("escape-2"), tree("escape-outside"));
     let mut a = replica(&net, "a");
-    a.put("d/x.txt", b"x", PutOptions::default()).unwrap();
+    a.put("d/x.txt", b"x", crate::sync::PutOptions::default())
+        .unwrap();
     a.sync().unwrap();
     std::os::unix::fs::symlink(&outside, two.join("d")).unwrap();
     let mut b = replica(&net, "b");
@@ -256,9 +257,9 @@ fn refuses_symlink_when_target_climbs_out_of_the_tree() {
     let net = net();
     let two = tree("link-2");
     let mut a = replica(&net, "a");
-    a.put_symlink("l", "../../etc", PutOptions::default())
+    a.put_symlink("l", "../../etc", crate::sync::PutOptions::default())
         .unwrap();
-    a.put_symlink("ok", "sub/../x", PutOptions::default())
+    a.put_symlink("ok", "sub/../x", crate::sync::PutOptions::default())
         .unwrap();
     a.sync().unwrap();
     let mut b = replica(&net, "b");

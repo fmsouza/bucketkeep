@@ -22,7 +22,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          state=$(gh workflow view nightly.yml --json state --jq .state)
+          state=$(gh api "repos/$GH_REPO/actions/workflows/nightly.yml" --jq .state)
           if [ "$state" = disabled_inactivity ]; then
             gh workflow enable nightly.yml
             echo "::warning::nightly.yml had been disabled for inactivity; enabled it again"
