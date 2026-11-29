@@ -21,6 +21,7 @@ md-5 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+quick-xml = { workspace = true }
 
 [features]
 default = []

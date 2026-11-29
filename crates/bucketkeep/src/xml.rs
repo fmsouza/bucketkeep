@@ -1,9 +1,14 @@
-//! A small, bounded XML reader and writer for S3's wire format.
+//! A small, bounded XML tree for S3's wire format, read with `quick-xml`.
 //!
 //! Hostile-input posture: no DTD (`<!DOCTYPE` is rejected, so no external or recursive entities),
 //! only the five predefined entities and numeric character references, nesting capped at
 //! [`MAX_DEPTH`], documents capped at [`MAX_BYTES`], and no panics. Namespace prefixes are
 //! dropped from element names, which is all S3 documents need.
+
+use quick_xml::XmlVersion;
+use quick_xml::escape::{escape, partial_escape, resolve_predefined_entity};
+use quick_xml::events::{BytesRef, BytesStart, Event};
+use quick_xml::reader::Reader;
 
 use crate::{Error, Result};
 
@@ -122,12 +127,13 @@ impl Element {
 }
 
 fn escape_into(text: &str, out: &mut String, attr: bool) {
-    for c in text.chars() {
+    let escaped = if attr {
+        escape(text)
+    } else {
+        partial_escape(text)
+    };
+    for c in escaped.chars() {
         match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' if attr => out.push_str("&quot;"),
             '\r' => out.push_str("&#13;"),
             '\n' if attr => out.push_str("&#10;"),
             '\t' if attr => out.push_str("&#9;"),
@@ -162,221 +168,104 @@ fn write_element(el: &Element, out: &mut String) {
     out.push('>');
 }
 
+fn fail(why: impl std::fmt::Display) -> Error {
+    Error::parse("xml", why.to_string())
+}
+
+fn open(start: &BytesStart<'_>) -> Result<Element> {
+    let mut el = Element::new(start.local_name().as_ref());
+    for attr in start.attributes() {
+        let attr = attr.map_err(fail)?;
+        let key: &str = attr.key.as_ref();
+        let value = attr
+            .normalized_value(XmlVersion::Implicit1_0)
+            .map_err(fail)?;
+        el.attrs.push((key.to_string(), value.into_owned()));
+    }
+    Ok(el)
+}
+
+fn push_text(stack: &mut [Element], text: &str) -> Result<()> {
+    let Some(el) = stack.last_mut() else {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        return Err(fail("text outside the root element"));
+    };
+    if let Some(Node::Text(last)) = el.children.last_mut() {
+        last.push_str(text);
+    } else if !text.is_empty() {
+        el.children.push(Node::Text(text.to_string()));
+    }
+    Ok(())
+}
+
+fn close(stack: &mut [Element], root: &mut Option<Element>, el: Element) {
+    match stack.last_mut() {
+        Some(parent) => parent.children.push(Node::Element(el)),
+        None => *root = Some(el),
+    }
+}
+
+fn entity(reference: &BytesRef<'_>) -> Result<String> {
+    if let Some(c) = reference.resolve_char_ref().map_err(fail)? {
+        return Ok(c.to_string());
+    }
+    resolve_predefined_entity(reference)
+        .map(str::to_string)
+        .ok_or_else(|| fail(format!("unknown entity &{};", &**reference)))
+}
+
 /// Parse a document and return its root element.
 pub fn parse(doc: &[u8]) -> Result<Element> {
     if doc.len() > MAX_BYTES {
-        return Err(Error::parse("xml", "document too large"));
+        return Err(fail("document too large"));
     }
-    let text = std::str::from_utf8(doc).map_err(|_| Error::parse("xml", "not utf-8"))?;
-    let mut p = Parser { s: text, i: 0 };
-    p.misc(true)?;
-    if !p.rest().starts_with('<') {
-        return Err(p.err("expected the root element"));
-    }
-    let root = p.element(1)?;
-    p.misc(false)?;
-    if p.i != p.s.len() {
-        return Err(p.err("content after the root element"));
-    }
-    Ok(root)
-}
-
-struct Parser<'a> {
-    s: &'a str,
-    i: usize,
-}
-
-fn local(name: &str) -> &str {
-    name.rsplit_once(':').map_or(name, |(_, l)| l)
-}
-
-fn is_name_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-}
-
-impl<'a> Parser<'a> {
-    fn err(&self, why: &str) -> Error {
-        Error::parse("xml", format!("{why} at byte {}", self.i))
-    }
-
-    fn rest(&self) -> &'a str {
-        self.s.get(self.i..).unwrap_or("")
-    }
-
-    fn ws(&mut self) {
-        let r = self.rest();
-        self.i += r.len() - r.trim_start_matches([' ', '\t', '\r', '\n']).len();
-    }
-
-    fn skip_past(&mut self, end: &str) -> Result<()> {
-        match self.rest().find(end) {
-            Some(at) => {
-                self.i += at + end.len();
-                Ok(())
-            }
-            None => Err(self.err("unterminated construct")),
+    let text = std::str::from_utf8(doc).map_err(|_| fail("not utf-8"))?;
+    let mut reader = Reader::from_str(text);
+    let mut stack: Vec<Element> = Vec::new();
+    let mut root: Option<Element> = None;
+    loop {
+        let event = reader.read_event().map_err(fail)?;
+        let is_start = matches!(event, Event::Start(_) | Event::Empty(_));
+        if is_start && stack.is_empty() && root.is_some() {
+            return Err(fail("content after the root element"));
         }
-    }
-
-    /// Whitespace, comments and processing instructions around the root.
-    fn misc(&mut self, prolog: bool) -> Result<()> {
-        loop {
-            self.ws();
-            let r = self.rest();
-            if r.starts_with("<?") {
-                self.skip_past("?>")?;
-            } else if r.starts_with("<!--") {
-                self.skip_past("-->")?;
-            } else if r.starts_with("<!") {
-                let what = if prolog {
-                    "DTDs are not accepted"
-                } else {
-                    "unexpected declaration"
-                };
-                return Err(self.err(what));
-            } else {
-                return Ok(());
-            }
+        if is_start && stack.len() >= MAX_DEPTH {
+            return Err(fail("elements nested too deeply"));
         }
-    }
-
-    fn name(&mut self) -> Result<&'a str> {
-        let r = self.rest();
-        let len = r.find(|c: char| !is_name_char(c)).unwrap_or(r.len());
-        if len == 0 {
-            return Err(self.err("expected a name"));
-        }
-        self.i += len;
-        Ok(&r[..len])
-    }
-
-    fn element(&mut self, depth: usize) -> Result<Element> {
-        if depth > MAX_DEPTH {
-            return Err(self.err("nesting too deep"));
-        }
-        self.i += 1; // '<'
-        let raw_name = self.name()?;
-        let mut el = Element::new(local(raw_name));
-        loop {
-            self.ws();
-            let r = self.rest();
-            if let Some(after) = r.strip_prefix("/>") {
-                self.i = self.s.len() - after.len();
-                return Ok(el);
+        match event {
+            Event::Start(start) => stack.push(open(&start)?),
+            Event::Empty(start) => {
+                let el = open(&start)?;
+                close(&mut stack, &mut root, el);
             }
-            if r.starts_with('>') {
-                self.i += 1;
-                break;
+            Event::End(_) => {
+                let el = stack.pop().ok_or_else(|| fail("unexpected end tag"))?;
+                close(&mut stack, &mut root, el);
             }
-            let attr = self.name()?;
-            self.ws();
-            if !self.rest().starts_with('=') {
-                return Err(self.err("expected = after attribute name"));
-            }
-            self.i += 1;
-            self.ws();
-            let quote = match self.rest().chars().next() {
-                Some(q @ ('"' | '\'')) => q,
-                _ => return Err(self.err("attribute value must be quoted")),
-            };
-            self.i += 1;
-            let r = self.rest();
-            let end = r
-                .find(quote)
-                .ok_or_else(|| self.err("unterminated attribute"))?;
-            let value = decode_entities(&r[..end]).map_err(|why| self.err(why))?;
-            self.i += end + 1;
-            el.attrs.push((attr.to_string(), value));
-        }
-        let mut has_elements = false;
-        loop {
-            let r = self.rest();
-            if r.is_empty() {
-                return Err(self.err("unclosed element"));
-            }
-            if r.starts_with("</") {
-                self.i += 2;
-                let close = self.name()?;
-                if close != raw_name {
-                    return Err(self.err("mismatched closing tag"));
+            Event::Text(t) => push_text(&mut stack, &t.xml10_content())?,
+            Event::CData(c) => {
+                if stack.is_empty() {
+                    return Err(fail("cdata outside the root element"));
                 }
-                self.ws();
-                if !self.rest().starts_with('>') {
-                    return Err(self.err("expected >"));
-                }
-                self.i += 1;
-                if has_elements {
-                    el.children
-                        .retain(|n| !matches!(n, Node::Text(t) if t.trim().is_empty()));
-                }
-                return Ok(el);
+                push_text(&mut stack, &c.xml10_content())?;
             }
-            if r.starts_with("<!--") {
-                self.skip_past("-->")?;
-            } else if let Some(body) = r.strip_prefix("<![CDATA[") {
-                let end = body
-                    .find("]]>")
-                    .ok_or_else(|| self.err("unterminated CDATA"))?;
-                push_text(&mut el, body[..end].to_string());
-                self.i += "<![CDATA[".len() + end + 3;
-            } else if r.starts_with("<!") || r.starts_with("<?") {
-                return Err(self.err("unexpected declaration inside an element"));
-            } else if r.starts_with('<') {
-                let child = self.element(depth + 1)?;
-                has_elements = true;
-                el.children.push(Node::Element(child));
-            } else {
-                let end = r.find('<').unwrap_or(r.len());
-                let text = decode_entities(&r[..end]).map_err(|why| self.err(why))?;
-                self.i += end;
-                push_text(&mut el, text);
+            Event::GeneralRef(reference) => {
+                if stack.is_empty() {
+                    return Err(fail("reference outside the root element"));
+                }
+                push_text(&mut stack, &entity(&reference)?)?;
             }
+            Event::DocType(_) => return Err(fail("document type declarations are not accepted")),
+            Event::Decl(_) | Event::PI(_) | Event::Comment(_) => {}
+            Event::Eof => break,
         }
     }
-}
-
-fn push_text(el: &mut Element, text: String) {
-    if text.is_empty() {
-        return;
+    if !stack.is_empty() {
+        return Err(fail("unclosed element"));
     }
-    if let Some(Node::Text(prev)) = el.children.last_mut() {
-        prev.push_str(&text);
-    } else {
-        el.children.push(Node::Text(text));
-    }
-}
-
-fn decode_entities(raw: &str) -> core::result::Result<String, &'static str> {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        let semi = after.find(';').ok_or("unterminated entity")?;
-        let name = &after[..semi];
-        let c = match name {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            _ => {
-                let code = if let Some(hex) = name.strip_prefix("#x") {
-                    u32::from_str_radix(hex, 16).ok()
-                } else if let Some(dec) = name.strip_prefix('#') {
-                    dec.parse().ok()
-                } else {
-                    return Err("unknown entity");
-                };
-                code.and_then(char::from_u32)
-                    .ok_or("bad character reference")?
-            }
-        };
-        out.push(c);
-        rest = &after[semi + 1..];
-    }
-    out.push_str(rest);
-    Ok(out)
+    root.ok_or_else(|| fail("expected the root element"))
 }
 
 #[cfg(test)]
