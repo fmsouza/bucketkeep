@@ -493,6 +493,10 @@ mod tests {
             stream
                 .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 .unwrap();
+            // Closing with unread ClientHello bytes makes Windows send an RST, which can discard the
+            // reply and turn the client's TLS error into a reset. Drain until the client hangs up.
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest);
         });
         let mut t = StdTransport::new(StdTransportOptions::default());
         let req = HttpRequest::new(
