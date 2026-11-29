@@ -1,0 +1,36 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fmsouza/lanekeep/main/schema/lanekeep.schema.json",
+  "include": ["crates/**/*.rs", "**/Cargo.toml", ".github/**/*.yml"],
+  "exclude": ["**/target/**", "lanekeep/**", ".lanekeep/**"],
+  "namespaces": ["bucketkeep"],
+  "severity": { "lanekeep/parse": "error" },
+  "timeouts": { "global": 180000 },
+  "suppressions": { "forbidFileScope": true, "unused": "error" },
+  "rules": [
+    { "rule": "lanekeep/no-unwrap", "options": {} },
+    { "rule": "lanekeep/no-glob-import", "options": { "allow": ["super::*"] } },
+    { "rule": "lanekeep/no-assertionless-test", "options": {} },
+    {
+      "rule": "lanekeep/no-restricted-calls",
+      "options": {
+        "restrictions": [
+          { "call": "*SystemTime::now", "from": ["!crates/bucketkeep/src/time.rs"], "reason": "take time from a `Clock` so it is testable and works in WASM" },
+          { "call": "*Instant::now", "from": ["!crates/bucketkeep/src/time.rs", "!crates/bucketkeep/src/http/std_transport.rs"], "reason": "take time from a `Clock`" },
+          { "call": "*TcpStream::*", "from": ["!crates/bucketkeep/src/http/std_transport.rs", "!crates/bucketkeep/tests/**"], "reason": "network I/O goes through a `Transport`" },
+          { "call": "*TcpListener::*", "from": ["!crates/bucketkeep/src/http/std_transport.rs", "!crates/bucketkeep/tests/**"], "reason": "network I/O goes through a `Transport`" },
+          { "call": "std::fs::*", "from": ["!crates/bucketkeep/src/fs.rs", "!crates/bucketkeep/src/sync/state.rs", "!crates/bucketkeep/tests/**"], "reason": "filesystem access lives in `fs` and `FileStateStore`" },
+          { "call": "fs::*", "from": ["!crates/bucketkeep/src/fs.rs", "!crates/bucketkeep/src/sync/state.rs", "!crates/bucketkeep/tests/**"], "reason": "filesystem access lives in `fs` and `FileStateStore`" },
+          { "call": "*env::var*", "from": ["!crates/bucketkeep/tests/**"], "reason": "configuration is passed in, never read from the environment" },
+          { "call": "*process::*", "reason": "a library never spawns or exits processes" },
+          { "call": "*thread::sleep", "from": ["!crates/bucketkeep/src/s3/retry.rs"], "reason": "sleep through the retry policy's `Sleeper`" }
+        ]
+      }
+    },
+    { "rule": "./lanekeep/rules/test-naming.rule.ts", "options": {} },
+    "./lanekeep/rules/test-aaa.rule.ts",
+    "./lanekeep/rules/no-dependencies.rule.ts",
+    { "rule": "./lanekeep/rules/unsafe-confined.rule.ts", "options": { "allow": ["crates/bucketkeep-wasm/src/abi.rs"] } },
+    "./lanekeep/rules/secret-fields.rule.ts",
+    "./lanekeep/rules/actions-pinned.rule.ts"
+  ]
+}

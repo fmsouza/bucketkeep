@@ -1,0 +1,8 @@
+[package]
+name = "x"
+
+[dependencies]
+bucketkeep = { path = "../bucketkeep" }
+
+[dev-dependencies]
+bucketkeep = { workspace = true }

@@ -1,0 +1,9 @@
+[files]
+extend-exclude = ["target/", "*.lock", "crates/bucketkeep/tests/vectors/"]
+
+[default]
+# Hex digests, base64 and SigV4 test vectors are not words.
+extend-ignore-re = ["[0-9a-fA-F]{16,}", "[A-Za-z0-9+/=_-]{32,}"]
+
+[default.extend-words]
+bucketkeep = "bucketkeep"

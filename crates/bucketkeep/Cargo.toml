@@ -1,0 +1,21 @@
+[package]
+name = "bucketkeep"
+description = "Zero-dependency S3 backup and sync engine: revisions, conflict resolution and audit logs over any S3-compatible bucket. Rust library and WebAssembly module."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+
+[features]
+default = []
+# Exposes `bucketkeep::testing` (an in-memory S3-compatible server) to downstream tests.
+testing = []
+
+[lints]
+workspace = true

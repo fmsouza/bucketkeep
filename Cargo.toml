@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/bucketkeep", "crates/bucketkeep-wasm"]
+default-members = ["crates/bucketkeep"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/fmsouza/bucketkeep"
+homepage = "https://github.com/fmsouza/bucketkeep"
+authors = ["Fred Souza <1396615+fmsouza@users.noreply.github.com>"]
+keywords = ["s3", "sync", "backup", "wasm", "no-dependencies"]
+categories = ["filesystem", "network-programming", "wasm"]
+
+# Zero external dependencies, enforced by lanekeep (bucketkeep/no-dependencies).
+[workspace.dependencies]
+bucketkeep = { version = "0.0.0", path = "crates/bucketkeep" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+exit = "deny"
+
+[profile.release]
+# Overflow is a bug; in a storage engine a loud abort beats a silent wrap.
+overflow-checks = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.wasm]
+inherits = "release"
+opt-level = "s"
+strip = true

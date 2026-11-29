@@ -1,0 +1,13 @@
+{
+  "include": ["cases/**/*.rs", "cases/**/*.yml", "cases/**/*.toml"],
+  "exclude": [],
+  "namespaces": ["bucketkeep"],
+  "rules": [
+    { "rule": "./.lk-rules/test-naming.rule.ts", "options": {} },
+    "./.lk-rules/test-aaa.rule.ts",
+    "./.lk-rules/no-dependencies.rule.ts",
+    { "rule": "./.lk-rules/unsafe-confined.rule.ts", "options": { "allow": ["**/abi/abi.rs"] } },
+    "./.lk-rules/secret-fields.rule.ts",
+    "./.lk-rules/actions-pinned.rule.ts"
+  ]
+}

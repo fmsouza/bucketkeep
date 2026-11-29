@@ -1,0 +1,22 @@
+# bucketkeep has no external dependencies; this file keeps it that way and fails loudly if one
+# appears (lanekeep's bucketkeep/no-dependencies catches it earlier, at commit time).
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = ["MIT", "Apache-2.0"]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

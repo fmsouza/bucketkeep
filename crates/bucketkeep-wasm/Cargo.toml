@@ -1,0 +1,20 @@
+[package]
+name = "bucketkeep-wasm"
+description = "bucketkeep as a WebAssembly module with a JSON ABI, for any language with a WASM runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bucketkeep = { workspace = true }
+
+[lints]
+workspace = true
