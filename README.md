@@ -167,6 +167,7 @@ writes where the store supports them), so only one replica does maintenance at a
 | `oplog` | `false` | Write a JSON-lines log of every S3 call and engine operation under `.bucketkeep/logs/<client>/<session>/`. Never headers, credentials or content. |
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
 | `skip_damaged` | `false` | Step over a journal entry that is present but unreadable (corrupt, fails decryption, wrong client or sequence) instead of retrying it forever. It is recorded in the local state and listed once in `SyncReport::skipped`; that commit's changes are lost. Missing entries are still waited for. |
+| `client_info` | none | `ClientInfo { name, platform, app_version }`. Published to `.bucketkeep/clients/<client>.json` (sealed when encrypted) on the first sync after open, whenever it changes, and on each push that pushed something, with the server time as `last_seen`. `Replica::clients()` lists every client's record; `Replica::forget_client()` removes your own. A failed record write never fails the sync (the next push retries it). Compaction and GC leave these records alone. |
 
 ### Bucket layout
 
@@ -178,6 +179,7 @@ writes where the store supports them), so only one replica does maintenance at a
   snapshots/<hlc>-<client>.json     folded state + journal cursors
   leases/<name>.json                maintenance leases
   staged/<client>.json              chunks uploaded but not yet pushed (kept by gc)
+  clients/<client>.json             name, platform, app version, last seen (optional)
   logs/<client>/<session>/<n>.jsonl operation log (optional)
 ```
 
@@ -258,6 +260,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `replica.delete` / `rename` / `restore` | `handle, path / from, to / path, rev` |
 | `replica.conflicts` / `resolve` | `handle` / `handle, path, choice: {"keep": rev} \| {"write_b64": …} \| "keep_both"` |
 | `replica.pull` / `push` / `sync` / `pending` | `handle` |
+| `replica.clients` / `forget_client` | `handle` → `[{id, name, platform, app_version, last_seen_ms}]` / `handle` (set `options.client_info {name, platform?, app_version?}` to publish a record) |
 | `replica.compact` / `gc` | `handle, keep_last?, keep_newer_than_ms?` / `handle, grace_ms` |
 | `replica.export_state` / `close` | `handle` |
 

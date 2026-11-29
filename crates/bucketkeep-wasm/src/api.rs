@@ -11,8 +11,8 @@ use bucketkeep::http::{Headers, HttpRequest, HttpResponse, Method, Transport};
 use bucketkeep::json::{self, Value};
 use bucketkeep::s3::{Addressing, Config, Credentials, RawRequest, S3Client, check_response};
 use bucketkeep::sync::{
-    Choice, CompactOptions, EncryptionKey, Entry, MemoryStateStore, Policy, PutOptions, Replica,
-    ReplicaOptions, Retention, RevId, Revision, StateStore, SyncReport,
+    Choice, ClientInfo, CompactOptions, EncryptionKey, Entry, MemoryStateStore, Policy, PutOptions,
+    Replica, ReplicaOptions, Retention, RevId, Revision, StateStore, SyncReport,
 };
 use bucketkeep::time::{Clock, FixedClock};
 use bucketkeep::{Error, Result, TransportKind};
@@ -174,6 +174,21 @@ fn options(args: &Value) -> Result<ReplicaOptions> {
     }
     if let Some(b) = v.get("skip_damaged").and_then(Value::as_bool) {
         o.skip_damaged = b;
+    }
+    if let Some(i) = v.get("client_info").filter(|i| !matches!(i, Value::Null)) {
+        o.client_info = Some(ClientInfo {
+            name: str_arg(i, "name")?.to_string(),
+            platform: i
+                .get("platform")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            app_version: i
+                .get("app_version")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
     }
     if v.get("encryption_key_b64").is_some() {
         let raw = bytes_arg(v, "encryption_key_b64")?;
@@ -503,6 +518,8 @@ impl Api {
             | "replica.push"
             | "replica.sync"
             | "replica.pending"
+            | "replica.clients"
+            | "replica.forget_client"
             | "replica.compact"
             | "replica.gc" => self.replica(args)?,
             _ => return Err(Error::invalid("op", format!("unknown operation `{op}`"))),
@@ -601,6 +618,24 @@ impl Api {
             "replica.push" => report_value(&r.push()?),
             "replica.sync" => report_value(&r.sync()?),
             "replica.pending" => Value::object([("pending", Value::from(r.pending() as u64))]),
+            "replica.clients" => Value::Array(
+                r.clients()?
+                    .iter()
+                    .map(|c| {
+                        Value::object([
+                            ("id", Value::from(c.id.as_str())),
+                            ("name", Value::from(c.info.name.as_str())),
+                            ("platform", Value::from(c.info.platform.as_str())),
+                            ("app_version", Value::from(c.info.app_version.as_str())),
+                            ("last_seen_ms", Value::from(c.last_seen_ms)),
+                        ])
+                    })
+                    .collect(),
+            ),
+            "replica.forget_client" => {
+                r.forget_client()?;
+                done()
+            }
             "replica.compact" => {
                 let out = r.compact(&CompactOptions {
                     retention: retention(args)?,

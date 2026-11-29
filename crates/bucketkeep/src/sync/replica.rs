@@ -9,6 +9,7 @@ use crate::json::{self, Value};
 use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
 use crate::{Error, Result};
 
+use super::clients::ClientInfo;
 use super::conflict::{self, Policy, Resolution};
 use super::envelope::{EncryptionKey, Keys};
 use super::fold::{Conflict, State, equivalent};
@@ -51,6 +52,12 @@ pub struct ReplicaOptions {
     /// [`SyncReport::skipped`]; its commit is never applied. A *missing* entry is still waited
     /// for. Off by default: skipping loses that commit's changes.
     pub skip_damaged: bool,
+    /// Publish this replica's name, platform and app version for other clients to list
+    /// ([`Replica::clients`]). Written to `.bucketkeep/clients/<client>.json` (sealed when
+    /// encrypted) on the first sync after open, whenever it changes, and on every push that
+    /// pushed something, stamped with the server time. A failed write never fails the sync; the
+    /// next push retries it. `None` writes nothing.
+    pub client_info: Option<ClientInfo>,
 }
 
 impl Default for ReplicaOptions {
@@ -65,6 +72,7 @@ impl Default for ReplicaOptions {
             oplog: false,
             mirror: false,
             skip_damaged: false,
+            client_info: None,
         }
     }
 }
@@ -210,6 +218,8 @@ pub struct Replica<T: Transport, S: StateStore> {
     pub(super) log: Option<OpLog>,
     pub(super) session: String,
     pub(super) log_seq: u64,
+    /// The client info last written to the bucket by this session.
+    pub(super) client_written: Option<ClientInfo>,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -496,6 +506,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             log,
             session,
             log_seq: 0,
+            client_written: None,
         };
         let found = r.check_format()?;
         r.bind_namespace(found)?;
@@ -1599,6 +1610,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             let key = self.staged_key(&self.client.clone());
             self.s3.delete_object(&key, None)?;
         }
+        // Best effort: the commits are already durable, and a record that failed to write is
+        // retried by the next push.
+        let _ = self.publish_client(report.pushed > 0);
         Ok(report)
     }
 
