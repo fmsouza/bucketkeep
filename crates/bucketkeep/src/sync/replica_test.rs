@@ -388,6 +388,157 @@ fn retries_gap_when_middle_journal_entry_is_missing() {
     assert_eq!(b.list("").len(), 3);
 }
 
+fn skipping() -> ReplicaOptions {
+    ReplicaOptions {
+        skip_damaged: true,
+        ..ReplicaOptions::default()
+    }
+}
+
+const SEQ2: &str = ".bucketkeep/journal/a/0000000000000002.json";
+
+/// Client `a` writes seq 1..=3 (paths one, two, three) with the given options.
+fn three_commits(net: &Net, opts: ReplicaOptions) {
+    let mut a = open_with(net, "a", opts, MemoryStateStore::new());
+    for (i, p) in ["one", "two", "three"].into_iter().enumerate() {
+        a.put(p, &[i as u8], PutOptions::default()).unwrap();
+        a.sync().unwrap();
+    }
+}
+
+fn paths(r: &Replica<MemoryS3, MemoryStateStore>) -> Vec<String> {
+    r.list("").into_iter().map(|e| e.path.to_string()).collect()
+}
+
+fn client(id: &str) -> crate::sync::ClientId {
+    crate::sync::ClientId::new(id).unwrap()
+}
+
+#[test]
+fn skips_entry_once_when_journal_entry_is_corrupt_and_option_is_on() {
+    // Arrange
+    let net = net();
+    three_commits(&net, ReplicaOptions::default());
+    net.server.corrupt("bkt", SEQ2, b"{ not json".to_vec());
+    let mut b = open_with(&net, "b", skipping(), MemoryStateStore::new());
+    // Act
+    let first = b.sync().unwrap();
+    let second = b.sync().unwrap();
+    // Assert
+    assert_eq!(paths(&b), ["one", "three"]);
+    assert_eq!(first.skipped, [(client("a"), 2)]);
+    assert!(first.gaps.is_empty(), "{first:?}");
+    assert!(second.skipped.is_empty(), "{second:?}");
+}
+
+#[test]
+fn keeps_waiting_when_journal_entry_is_corrupt_and_option_is_off() {
+    // Arrange
+    let net = net();
+    three_commits(&net, ReplicaOptions::default());
+    net.server.corrupt("bkt", SEQ2, b"{ not json".to_vec());
+    let mut b = open(&net, "b");
+    // Act
+    let first = b.sync().unwrap();
+    let second = b.sync().unwrap();
+    // Assert
+    assert_eq!(paths(&b), ["one"]);
+    assert_eq!(first.gaps.len(), 1);
+    assert_eq!(second.gaps.len(), 1);
+    assert!(first.skipped.is_empty() && second.skipped.is_empty());
+}
+
+#[test]
+fn keeps_waiting_when_journal_entry_is_missing_and_option_is_on() {
+    // Arrange
+    let net = net();
+    three_commits(&net, ReplicaOptions::default());
+    net.server.remove("bkt", SEQ2);
+    let mut b = open_with(&net, "b", skipping(), MemoryStateStore::new());
+    // Act
+    let report = b.sync().unwrap();
+    // Assert
+    assert_eq!(paths(&b), ["one"]);
+    assert_eq!(report.gaps.len(), 1);
+    assert!(report.skipped.is_empty());
+}
+
+#[test]
+fn skips_entry_when_journal_entry_holds_another_seq() {
+    // Arrange
+    let net = net();
+    three_commits(&net, ReplicaOptions::default());
+    let first = net
+        .server
+        .object("bkt", ".bucketkeep/journal/a/0000000000000001.json")
+        .unwrap();
+    net.server.corrupt("bkt", SEQ2, first);
+    let mut b = open_with(&net, "b", skipping(), MemoryStateStore::new());
+    // Act
+    let report = b.sync().unwrap();
+    // Assert
+    assert_eq!(paths(&b), ["one", "three"]);
+    assert_eq!(report.skipped, [(client("a"), 2)]);
+}
+
+#[test]
+fn skips_entry_when_journal_entry_fails_decryption() {
+    // Arrange
+    let net = net();
+    let enc = |skip_damaged| ReplicaOptions {
+        encryption: Some(crate::sync::EncryptionKey::from_bytes([9u8; 32])),
+        skip_damaged,
+        ..ReplicaOptions::default()
+    };
+    three_commits(&net, enc(false));
+    net.server
+        .corrupt("bkt", SEQ2, b"not a sealed body".to_vec());
+    let mut b = open_with(&net, "b", enc(true), MemoryStateStore::new());
+    // Act
+    let report = b.sync().unwrap();
+    // Assert
+    assert_eq!(paths(&b), ["one", "three"]);
+    assert_eq!(report.skipped, [(client("a"), 2)]);
+}
+
+#[test]
+fn keeps_skip_across_reopen_when_state_is_saved() {
+    // Arrange
+    let net = net();
+    three_commits(&net, ReplicaOptions::default());
+    net.server.corrupt("bkt", SEQ2, b"{ not json".to_vec());
+    let store = MemoryStateStore::new();
+    let mut b = open_with(&net, "b", skipping(), store.clone());
+    b.sync().unwrap();
+    drop(b);
+    let mut again = open_with(&net, "b", skipping(), store);
+    // Act
+    let report = again.sync().unwrap();
+    // Assert
+    assert_eq!(paths(&again), ["one", "three"]);
+    assert!(report.skipped.is_empty() && report.gaps.is_empty());
+}
+
+#[test]
+fn loads_state_when_it_predates_the_skipped_field() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_with(&net, "a", skipping(), store.clone());
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    drop(a);
+    let saved = String::from_utf8(store.snapshot().unwrap()).unwrap();
+    let old = saved.replacen("\"skipped\":[],", "", 1);
+    assert_ne!(saved, old, "{saved}");
+    let mut legacy = MemoryStateStore::new();
+    legacy.save(old.as_bytes()).unwrap();
+    // Act
+    let reopened = Replica::open(s3(&net, "a", net.clock.clone()), skipping(), legacy);
+    // Assert
+    assert_eq!(paths(&reopened.unwrap()), ["p"]);
+}
+
 #[test]
 fn fails_with_client_id_clash_when_state_is_cloned() {
     // Arrange

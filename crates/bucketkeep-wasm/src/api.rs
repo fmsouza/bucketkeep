@@ -172,6 +172,9 @@ fn options(args: &Value) -> Result<ReplicaOptions> {
     if let Some(b) = v.get("mirror").and_then(Value::as_bool) {
         o.mirror = b;
     }
+    if let Some(b) = v.get("skip_damaged").and_then(Value::as_bool) {
+        o.skip_damaged = b;
+    }
     if v.get("encryption_key_b64").is_some() {
         let raw = bytes_arg(v, "encryption_key_b64")?;
         let key: [u8; 32] = raw
@@ -328,6 +331,15 @@ fn report_value(r: &SyncReport) -> Value {
             "gaps",
             Value::Array(
                 r.gaps
+                    .iter()
+                    .map(|(c, s)| Value::Array(vec![Value::from(c.as_str()), Value::from(*s)]))
+                    .collect(),
+            ),
+        ),
+        (
+            "skipped",
+            Value::Array(
+                r.skipped
                     .iter()
                     .map(|(c, s)| Value::Array(vec![Value::from(c.as_str()), Value::from(*s)]))
                     .collect(),

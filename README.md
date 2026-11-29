@@ -147,6 +147,7 @@ writes where the store supports them), so only one replica does maintenance at a
 | `encryption` | none | `EncryptionKey::from_bytes` or `from_passphrase`: journal, snapshots, blobs and logs are sealed with ChaCha20-Poly1305 and blob names are keyed hashes. The bucket then holds no paths, names or content in the clear. |
 | `oplog` | `false` | Write a JSON-lines log of every S3 call and engine operation under `.bucketkeep/logs/<client>/<session>/`. Never headers, credentials or content. |
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
+| `skip_damaged` | `false` | Step over a journal entry that is present but unreadable (corrupt, fails decryption, wrong client or sequence) instead of retrying it forever. It is recorded in the local state and listed once in `SyncReport::skipped`; that commit's changes are lost. Missing entries are still waited for. |
 
 ### Bucket layout
 
