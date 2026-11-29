@@ -150,9 +150,9 @@ enum Journal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Outbox {
-    seq: u64,
-    body: String,
+pub(super) struct Outbox {
+    pub(super) seq: u64,
+    pub(super) body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,9 +162,9 @@ pub(super) struct Local {
     pub(super) next_rev: u64,
     pub(super) cursors: BTreeMap<ClientId, u64>,
     pub(super) pending: Vec<Revision>,
-    outbox: Option<Outbox>,
+    pub(super) outbox: Option<Outbox>,
     pub(super) conditional: Option<bool>,
-    adopted: bool,
+    pub(super) adopted: bool,
     pub(super) mirrored: BTreeMap<LogicalPath, RevId>,
     /// Journal entries stepped over because they were unreadable (see
     /// [`ReplicaOptions::skip_damaged`]).
@@ -201,6 +201,10 @@ pub struct Replica<T: Transport, S: StateStore> {
     pub(super) log: Option<OpLog>,
     pub(super) session: String,
     pub(super) log_seq: u64,
+    /// How the local state reaches the store (whole, or as appended changes).
+    pub(super) persist: super::persist::Persist,
+    /// Set while [`Replica::batch`] runs: staging then defers its save and marker.
+    pub(super) batch: Option<super::batch::BatchState>,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -231,11 +235,122 @@ fn get_u64(v: &Value, k: &str) -> Result<u64> {
 }
 
 impl Local {
-    fn to_json(&self, client: &ClientId, prefix: &str, state: &State) -> String {
-        Value::object([
+    /// The whole local state as JSON. The revisions are written one at a time, never as a
+    /// second in-memory tree of the whole folded state.
+    pub(super) fn to_json(
+        &self,
+        client: &ClientId,
+        prefix: &str,
+        state: &State,
+        generation: u64,
+    ) -> String {
+        let mut pairs = vec![
             ("v", Value::from(STATE_FORMAT)),
             ("client", Value::from(client.as_str())),
             ("prefix", Value::from(prefix)),
+            ("gen", Value::from(generation)),
+        ];
+        pairs.extend(self.scalar_pairs());
+        pairs.push((
+            "pending",
+            Value::Array(self.pending.iter().map(Revision::to_value).collect()),
+        ));
+        pairs.push((
+            "mirrored",
+            Value::object(
+                self.mirrored
+                    .iter()
+                    .map(|(p, r)| (p.to_string(), Value::from(r.as_str()))),
+            ),
+        ));
+        pairs.push((
+            "skipped",
+            Value::Array(
+                self.skipped
+                    .iter()
+                    .map(|(c, s)| Value::Array(vec![Value::from(c.as_str()), Value::from(*s)]))
+                    .collect(),
+            ),
+        ));
+        let mut out = Value::object(pairs).to_json();
+        out.pop(); // the closing brace
+        out.push_str(",\"revisions\":[");
+        for (i, r) in state.revisions().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&r.to_value().to_json());
+        }
+        out.push_str("]}");
+        out
+    }
+
+    /// Rebuild the local state from [`Local::to_json`]'s document (older ones have no `gen`).
+    pub(super) fn from_value(
+        v: &Value,
+        client: &ClientId,
+        prefix: &str,
+    ) -> Result<(Self, State, u64)> {
+        if v.get("v").and_then(Value::as_u64) != Some(STATE_FORMAT) {
+            return Err(Error::State("unsupported state format".into()));
+        }
+        if v.get("client").and_then(Value::as_str) != Some(client.as_str())
+            || v.get("prefix").and_then(Value::as_str) != Some(prefix)
+        {
+            return Err(Error::State(
+                "the state belongs to another client or namespace".into(),
+            ));
+        }
+        let revs = |k: &str| -> Result<&[Value]> {
+            v.get(k)
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::State(format!("state field `{k}` is missing")))
+        };
+        let mut state = State::default();
+        for r in revs("revisions")? {
+            state.insert(Revision::from_value(r)?);
+        }
+        let mut skipped = BTreeSet::new();
+        for e in v.get("skipped").and_then(Value::as_array).unwrap_or(&[]) {
+            let bad = || Error::State("bad skipped entry".into());
+            let pair = e.as_array().ok_or_else(bad)?;
+            let (Some(c), Some(s)) = (
+                pair.first().and_then(Value::as_str),
+                pair.get(1).and_then(Value::as_u64),
+            ) else {
+                return Err(bad());
+            };
+            skipped.insert((ClientId::new(c)?, s));
+        }
+        let mut local = Self {
+            pending: revs("pending")?
+                .iter()
+                .map(Revision::from_value)
+                .collect::<Result<_>>()?,
+            mirrored: v
+                .get("mirrored")
+                .and_then(Value::as_object)
+                .unwrap_or(&[])
+                .iter()
+                .map(|(p, r)| {
+                    let rev = r
+                        .as_str()
+                        .ok_or_else(|| Error::State("bad mirror entry".into()))?;
+                    Ok((LogicalPath::new(p)?, RevId::parse(rev)?))
+                })
+                .collect::<Result<_>>()?,
+            skipped,
+            ..Self::default()
+        };
+        local.set_scalars(v)?;
+        let generation = v.get("gen").and_then(Value::as_u64).unwrap_or(0);
+        Ok((local, state, generation))
+    }
+
+    /// The small fields every saved record carries whole: clock, counters, cursors, outbox and
+    /// flags (the large collections are saved whole or as changes).
+    pub(super) fn scalar_pairs(&self) -> Vec<(&'static str, Value)> {
+        vec![
             ("hlc", Value::from(self.hlc.encode())),
             ("next_seq", Value::from(self.next_seq)),
             ("next_rev", Value::from(self.next_rev)),
@@ -246,10 +361,6 @@ impl Local {
                         .iter()
                         .map(|(c, s)| (c.to_string(), Value::from(*s))),
                 ),
-            ),
-            (
-                "pending",
-                Value::Array(self.pending.iter().map(Revision::to_value).collect()),
             ),
             (
                 "outbox",
@@ -265,55 +376,11 @@ impl Local {
                 self.conditional.map_or(Value::Null, Value::from),
             ),
             ("adopted", Value::from(self.adopted)),
-            (
-                "mirrored",
-                Value::object(
-                    self.mirrored
-                        .iter()
-                        .map(|(p, r)| (p.to_string(), Value::from(r.as_str()))),
-                ),
-            ),
-            (
-                "skipped",
-                Value::Array(
-                    self.skipped
-                        .iter()
-                        .map(|(c, s)| Value::Array(vec![Value::from(c.as_str()), Value::from(*s)]))
-                        .collect(),
-                ),
-            ),
-            (
-                "revisions",
-                Value::Array(state.revisions().map(Revision::to_value).collect()),
-            ),
-        ])
-        .to_json()
+        ]
     }
 
-    fn from_json(text: &str, client: &ClientId, prefix: &str) -> Result<(Self, State)> {
-        let v = json::parse(text)?;
-        if v.get("v").and_then(Value::as_u64) != Some(STATE_FORMAT) {
-            return Err(Error::State("unsupported state format".into()));
-        }
-        if v.get("client").and_then(Value::as_str) != Some(client.as_str())
-            || v.get("prefix").and_then(Value::as_str) != Some(prefix)
-        {
-            return Err(Error::State(
-                "the state belongs to another client or namespace".into(),
-            ));
-        }
-        let revs = |k: &str| -> Result<Vec<Revision>> {
-            v.get(k)
-                .and_then(Value::as_array)
-                .ok_or_else(|| Error::State(format!("state field `{k}` is missing")))?
-                .iter()
-                .map(Revision::from_value)
-                .collect()
-        };
-        let mut state = State::default();
-        for r in revs("revisions")? {
-            state.insert(r);
-        }
+    /// Set the fields [`Local::scalar_pairs`] writes from `v`.
+    pub(super) fn set_scalars(&mut self, v: &Value) -> Result<()> {
         let mut cursors = BTreeMap::new();
         for (c, s) in v.get("cursors").and_then(Value::as_object).unwrap_or(&[]) {
             let seq = s
@@ -321,19 +388,7 @@ impl Local {
                 .ok_or_else(|| Error::State("bad cursor".into()))?;
             cursors.insert(ClientId::new(c)?, seq);
         }
-        let mut skipped = BTreeSet::new();
-        for e in v.get("skipped").and_then(Value::as_array).unwrap_or(&[]) {
-            let bad = || Error::State("bad skipped entry".into());
-            let pair = e.as_array().ok_or_else(bad)?;
-            let (Some(c), Some(s)) = (
-                pair.first().and_then(Value::as_str),
-                pair.get(1).and_then(Value::as_u64),
-            ) else {
-                return Err(bad());
-            };
-            skipped.insert((ClientId::new(c)?, s));
-        }
-        let outbox = match v.get("outbox") {
+        self.outbox = match v.get("outbox") {
             None | Some(Value::Null) => None,
             Some(o) => Some(Outbox {
                 seq: get_u64(o, "seq")?,
@@ -344,30 +399,13 @@ impl Local {
                     .to_string(),
             }),
         };
-        let local = Self {
-            hlc: Hlc::decode(v.get("hlc").and_then(Value::as_str).unwrap_or(""))?,
-            next_seq: get_u64(&v, "next_seq")?,
-            next_rev: get_u64(&v, "next_rev")?,
-            cursors,
-            pending: revs("pending")?,
-            outbox,
-            conditional: v.get("conditional").and_then(Value::as_bool),
-            adopted: v.get("adopted").and_then(Value::as_bool).unwrap_or(false),
-            mirrored: v
-                .get("mirrored")
-                .and_then(Value::as_object)
-                .unwrap_or(&[])
-                .iter()
-                .map(|(p, r)| {
-                    let rev = r
-                        .as_str()
-                        .ok_or_else(|| Error::State("bad mirror entry".into()))?;
-                    Ok((LogicalPath::new(p)?, RevId::parse(rev)?))
-                })
-                .collect::<Result<_>>()?,
-            skipped,
-        };
-        Ok((local, state))
+        self.hlc = Hlc::decode(v.get("hlc").and_then(Value::as_str).unwrap_or(""))?;
+        self.next_seq = get_u64(v, "next_seq")?;
+        self.next_rev = get_u64(v, "next_rev")?;
+        self.cursors = cursors;
+        self.conditional = v.get("conditional").and_then(Value::as_bool);
+        self.adopted = v.get("adopted").and_then(Value::as_bool).unwrap_or(false);
+        Ok(())
     }
 }
 
@@ -414,14 +452,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         } else {
             format!("{}/.bucketkeep/", opts.prefix)
         };
-        let (local, state) = match store.load()? {
-            Some(bytes) => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| Error::State("state is not UTF-8".into()))?;
-                Local::from_json(&text, &client, &opts.prefix)?
-            }
-            None => (Local::default(), State::default()),
-        };
+        let (local, state, persist) = super::persist::restore(&mut store, &client, &opts.prefix)?;
         let keys = opts.encryption.as_ref().map(Keys::derive);
         let log = opts.oplog.then(|| {
             let log = OpLog::new();
@@ -447,6 +478,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             log,
             session,
             log_seq: 0,
+            persist,
+            batch: None,
         };
         r.check_format()?;
         if r.local.conditional.is_none() {
@@ -482,13 +515,6 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// The folded state.
     pub fn state(&self) -> &State {
         &self.state
-    }
-
-    pub(super) fn save(&mut self) -> Result<()> {
-        let text = self
-            .local
-            .to_json(&self.client, &self.opts.prefix, &self.state);
-        self.store.save(text.as_bytes())
     }
 
     pub(crate) fn key(&self, rest: &str) -> String {
@@ -734,26 +760,61 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         chunks
     }
 
-    fn stage(&mut self, revisions: Vec<Revision>) -> Result<()> {
-        if revisions.iter().any(|r| !r.chunks.is_empty()) {
-            let mut chunks = self.staged_chunks();
-            chunks.extend(revisions.iter().flat_map(|r| r.chunks.iter().cloned()));
-            let doc = Value::object([
-                ("v", Value::from(1u64)),
-                ("client", Value::from(self.client.as_str())),
-                (
-                    "chunks",
-                    Value::Array(chunks.into_iter().map(Value::from).collect()),
-                ),
-            ]);
-            let key = self.staged_key(&self.client.clone());
-            self.put_body(&key, doc.to_json().as_bytes(), "application/json")?;
+    /// List the chunks of every unpushed revision, and of `extra`, in the staged marker.
+    pub(super) fn write_staged_marker(&mut self, extra: &[Revision]) -> Result<()> {
+        let mut chunks = self.staged_chunks();
+        chunks.extend(extra.iter().flat_map(|r| r.chunks.iter().cloned()));
+        let doc = Value::object([
+            ("v", Value::from(1u64)),
+            ("client", Value::from(self.client.as_str())),
+            (
+                "chunks",
+                Value::Array(chunks.into_iter().map(Value::from).collect()),
+            ),
+        ]);
+        let key = self.staged_key(&self.client.clone());
+        self.put_body(&key, doc.to_json().as_bytes(), "application/json")
+    }
+
+    /// Fold `revisions` into the state and queue them for the next push, saving once.
+    ///
+    /// The revisions may carry any client and clock; the engine does not check that they are
+    /// this replica's own. That keeps it usable by anything that builds revisions itself (a
+    /// history import, say) without a save per revision. Inside [`Replica::batch`] the save
+    /// and the staged marker wait for the end of the batch.
+    pub(super) fn stage(&mut self, revisions: Vec<Revision>) -> Result<()> {
+        let chunked = revisions.iter().any(|r| !r.chunks.is_empty());
+        if let Some(b) = &mut self.batch {
+            b.chunks_dirty |= chunked;
+        } else if chunked {
+            self.write_staged_marker(&revisions)?;
         }
+        let mut ids = Vec::with_capacity(revisions.len());
         for r in revisions {
+            ids.push(r.rev.clone());
             self.state.insert(r.clone());
             self.local.pending.push(r);
         }
+        self.persist.note_stage(ids);
+        if self.batch.is_some() {
+            return Ok(());
+        }
         self.save()
+    }
+
+    /// Fold one revision into the state, remembering it for the next incremental save.
+    pub(super) fn fold_revision(&mut self, r: Revision) {
+        if self.state.get(&r.rev).is_none() {
+            self.persist.note_insert(r.rev.clone());
+        }
+        self.state.insert(r);
+    }
+
+    /// Fold a pulled commit into the state.
+    fn fold_commit(&mut self, commit: &Commit) {
+        for r in &commit.revisions {
+            self.fold_revision(r.clone());
+        }
     }
 
     fn upload_blob(&mut self, hash: &str, data: &[u8]) -> Result<()> {
@@ -954,8 +1015,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     fn live_under(&self, path: &LogicalPath) -> Vec<Revision> {
         self.state
-            .paths()
-            .filter(|p| *p == path || p.is_inside(path))
+            .paths_within(path)
             .filter_map(|p| self.live(p).cloned())
             .collect()
     }
@@ -1153,6 +1213,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
         // Reported on every pass that steps over it; once the cursor is saved past it, never again.
         self.local.skipped.insert((c.clone(), seq));
+        self.persist.note_skip(c.clone(), seq);
         report.skipped.push((c.clone(), seq));
         if *c == self.client {
             self.local.next_seq = self.local.next_seq.max(seq.saturating_add(1));
@@ -1241,7 +1302,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                     }
                 }
             }
-            self.state.apply(&commit);
+            self.fold_commit(&commit);
             cursor = seq;
             report.pulled += 1;
         }
@@ -1291,7 +1352,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             {
                 self.local.next_rev = self.local.next_rev.max(n.saturating_add(1));
             }
-            self.state.insert(r.clone());
+            self.fold_revision(r.clone());
         }
         for (c, &seq) in &s.cursors {
             let cur = self.local.cursors.entry(c.clone()).or_insert(0);
@@ -1352,6 +1413,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     fn freeze(&mut self) -> Result<()> {
         let take = self.local.pending.len().min(MAX_REVISIONS_PER_COMMIT);
         let revisions: Vec<Revision> = self.local.pending.drain(..take).collect();
+        self.persist.note_drain(take);
         let hlc = revisions
             .iter()
             .map(|r| r.hlc)

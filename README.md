@@ -128,6 +128,26 @@ let resp = s3.raw(RawRequest { /* any S3 operation */ })?;
 | Hybrid logical clock | Orders revisions across machines. Revisions are stamped with the server's clock once a response has shown it, so a wrong local clock cannot win last-writer-wins; a commit more than a day ahead of the server is not followed. |
 | Blobs | Content over 4 KiB is split by content-defined chunking and stored once per chunk. |
 
+### Many small files
+
+Each `put` saves the local state. For a batch, stage everything and save once:
+
+```rust
+replica.put_many(&[("a/1", b"one".to_vec(), PutOptions::default()), ("a/2", b"two".to_vec(), PutOptions::default())])?;
+replica.batch(|b| {
+    b.put("a/3", b"three", PutOptions::default())?;
+    b.delete("a/1")?;
+    Ok(())
+})?;
+replica.push()?;   // writes the staged changes as few commits as the 10 000-revision limit allows
+```
+
+`FileStateStore` appends small records to `<state>.log` instead of rewriting the state file, so a
+write costs the size of the change, not of the state; a custom `StateStore` can do the same by
+implementing `append` and `load_appended`. A batch is not transactional: if the closure fails,
+what it staged stays staged. The replica still keeps every revision in memory (see
+`docs/architecture.md`).
+
 ### Conflicts
 
 `ReplicaOptions::policy` decides what happens when two replicas change a path concurrently:
@@ -228,6 +248,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `s3.parse` | `response {status, headers, body_b64}`, `error_in_body?`: maps S3 errors |
 | `replica.open` | `config`, `options?`, `state_b64?` → `{handle}` |
 | `replica.put` / `put_dir` / `put_symlink` | `handle, path, data_b64 / target, mtime_ms?, mode?, meta?` → `{rev}` |
+| `replica.put_many` | `handle, entries: [{path, data_b64, mtime_ms?, mode?, meta?}]` → `{revs}`: one save for all |
 | `replica.get` | `handle, path` or `handle, rev` → `{data_b64}` |
 | `replica.stat` / `list` / `history` | `handle, path / prefix` |
 | `replica.delete` / `rename` / `restore` | `handle, path / from, to / path, rev` |

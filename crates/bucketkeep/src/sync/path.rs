@@ -14,6 +14,13 @@ pub const RESERVED_ROOT: &str = ".bucketkeep";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LogicalPath(String);
 
+impl std::borrow::Borrow<str> for LogicalPath {
+    // Sound: `Eq`, `Ord` and `Hash` are derived from the inner `String`, as `str`'s are.
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl LogicalPath {
     /// Validate a path.
     pub fn new(path: &str) -> Result<Self> {
