@@ -9,6 +9,7 @@ pub mod encoding;
 mod error;
 pub mod json;
 mod secret;
+pub mod xml;
 
 pub use error::{Error, Result, ServiceError};
 pub use secret::Secret;
