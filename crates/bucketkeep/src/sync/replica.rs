@@ -326,20 +326,20 @@ impl Local {
 
 const KEY_CHECK: &[u8] = b"bucketkeep key check";
 
-fn format_doc(keys: Option<&Keys>, key: &str) -> String {
+fn format_doc(keys: Option<&Keys>, key: &str) -> Result<String> {
     let mut pairs = vec![
         ("format", Value::from(LAYOUT_FORMAT)),
         ("engine", Value::from("bucketkeep")),
         ("encrypted", Value::from(keys.is_some())),
     ];
     if let Some(k) = keys {
-        let check = k.seal(key, "key-check", KEY_CHECK);
+        let check = k.seal(key, "key-check", KEY_CHECK)?;
         pairs.push((
             "key_check",
             Value::from(crate::encoding::base64::encode(&check)),
         ));
     }
-    Value::object(pairs).to_json()
+    Ok(Value::object(pairs).to_json())
 }
 
 fn seq_of(key: &str) -> Option<u64> {
@@ -478,10 +478,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     /// The bytes to store at `key` for `plaintext` (sealed when encrypted).
-    pub(super) fn seal_body(&self, key: &str, plaintext: &[u8]) -> Vec<u8> {
+    pub(super) fn seal_body(&self, key: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
         match &self.keys {
             Some(k) => k.seal(key, &k.write_id(plaintext), plaintext),
-            None => plaintext.to_vec(),
+            None => Ok(plaintext.to_vec()),
         }
     }
 
@@ -509,7 +509,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         plaintext: &[u8],
         content_type: &str,
     ) -> Result<()> {
-        let mut put = PutObject::new(key, self.seal_body(key, plaintext));
+        let mut put = PutObject::new(key, self.seal_body(key, plaintext)?);
         put.content_type = Some(content_type.into());
         self.s3.put_object(put).map(|_| ())
     }
@@ -525,7 +525,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let body = match self.s3.get_object(GetObject::new(key.as_str())) {
             Ok(out) => out.body,
             Err(Error::NotFound(_)) => {
-                let doc = format_doc(self.keys.as_ref(), &key);
+                let doc = format_doc(self.keys.as_ref(), &key)?;
                 let mut put = PutObject::new(key.as_str(), doc.into_bytes());
                 put.if_none_match = Some("*".into());
                 put.content_type = Some("application/json".into());
@@ -723,7 +723,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
             refresh = true;
         }
-        let mut put = PutObject::new(key.as_str(), self.seal_body(&key, data));
+        let mut put = PutObject::new(key.as_str(), self.seal_body(&key, data)?);
         if self.conditional() && !refresh {
             put.if_none_match = Some("*".into());
         }
@@ -1291,7 +1291,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             written = true;
         }
         if !written {
-            let mut put = PutObject::new(key.as_str(), self.seal_body(&key, ob.body.as_bytes()));
+            let mut put = PutObject::new(key.as_str(), self.seal_body(&key, ob.body.as_bytes())?);
             put.content_type = Some("application/json".into());
             if self.conditional() {
                 put.if_none_match = Some("*".into());

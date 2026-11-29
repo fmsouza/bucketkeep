@@ -1,52 +1,45 @@
-//! HMAC-SHA256 (RFC 2104), tested with RFC 4231.
+//! HMAC-SHA256 (RFC 2104), from RustCrypto's `hmac`.
 
-use super::sha256::{Sha256, sha256};
+use hmac::{KeyInit, Mac};
 
-/// Keyed HMAC-SHA256 state, reusable for many messages under one key.
-#[derive(Clone, Debug)]
-pub struct HmacSha256 {
-    inner: Sha256,
-    outer: Sha256,
+/// A streaming HMAC-SHA256.
+#[derive(Clone)]
+pub struct HmacSha256(hmac::Hmac<sha2::Sha256>);
+
+impl std::fmt::Debug for HmacSha256 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HmacSha256(..)")
+    }
 }
 
 impl HmacSha256 {
-    /// Prepare HMAC under `key`.
+    /// A MAC keyed with `key` (any length).
     pub fn new(key: &[u8]) -> Self {
+        // RFC 2104: a key longer than the block is hashed, a shorter one zero-padded. Doing that
+        // here gives the block-sized key the infallible constructor takes.
         let mut block = [0u8; 64];
-        if key.len() > 64 {
-            block[..32].copy_from_slice(&sha256(key));
+        if key.len() > block.len() {
+            block[..32].copy_from_slice(&super::sha256(key));
         } else {
             block[..key.len()].copy_from_slice(key);
         }
-        let mut ipad = [0x36u8; 64];
-        let mut opad = [0x5cu8; 64];
-        for i in 0..64 {
-            ipad[i] ^= block[i];
-            opad[i] ^= block[i];
-        }
-        let mut inner = Sha256::new();
-        inner.update(&ipad);
-        let mut outer = Sha256::new();
-        outer.update(&opad);
+        let mac = hmac::Hmac::<sha2::Sha256>::new(&block.into());
         block.fill(0);
-        Self { inner, outer }
+        Self(mac)
     }
 
-    /// Absorb message bytes.
+    /// Feed `data`.
     pub fn update(&mut self, data: &[u8]) {
-        self.inner.update(data);
+        self.0.update(data);
     }
 
-    /// Finish and return the tag.
+    /// The tag of everything fed.
     pub fn finalize(self) -> [u8; 32] {
-        let inner = self.inner.finalize();
-        let mut outer = self.outer;
-        outer.update(&inner);
-        outer.finalize()
+        self.0.finalize().into_bytes().into()
     }
 }
 
-/// One-shot HMAC-SHA256.
+/// HMAC-SHA256 of `data` under `key`.
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut m = HmacSha256::new(key);
     m.update(data);

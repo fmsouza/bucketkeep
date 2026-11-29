@@ -11,12 +11,20 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/fmsouza/bucketkeep"
 homepage = "https://github.com/fmsouza/bucketkeep"
 authors = ["Fred Souza <1396615+fmsouza@users.noreply.github.com>"]
-keywords = ["s3", "sync", "backup", "wasm", "no-dependencies"]
+keywords = ["s3", "sync", "backup", "wasm", "webassembly"]
 categories = ["filesystem", "network-programming", "wasm"]
 
-# Zero external dependencies, enforced by lanekeep (bucketkeep/no-dependencies).
+# Every external crate is declared here, once, and must be on the reviewed list in
+# lanekeep/rules/approved-dependencies.rule.ts.
 [workspace.dependencies]
 bucketkeep = { version = "0.0.0", path = "crates/bucketkeep" }
+# Crypto (RustCrypto).
+sha2 = { version = "0.11", default-features = false }
+hmac = { version = "0.13", default-features = false }
+hkdf = { version = "0.13", default-features = false }
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+md-5 = { version = "0.11", default-features = false }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -1,6 +1,5 @@
-//! PBKDF2-HMAC-SHA256 (RFC 8018).
+//! PBKDF2-HMAC-SHA256 (RFC 8018), from RustCrypto's `pbkdf2`.
 
-use super::hmac::HmacSha256;
 use crate::{Error, Result};
 
 /// Fill `out` with PBKDF2-HMAC-SHA256(password, salt, iterations).
@@ -13,25 +12,7 @@ pub fn pbkdf2_hmac_sha256(
     if iterations == 0 {
         return Err(Error::invalid("pbkdf2 iterations", "must be at least 1"));
     }
-    let keyed = HmacSha256::new(password);
-    for (i, chunk) in out.chunks_mut(32).enumerate() {
-        let block_index =
-            u32::try_from(i + 1).map_err(|_| Error::invalid("pbkdf2 output length", "too long"))?;
-        let mut m = keyed.clone();
-        m.update(salt);
-        m.update(&block_index.to_be_bytes());
-        let mut u = m.finalize();
-        let mut t = u;
-        for _ in 1..iterations {
-            let mut m = keyed.clone();
-            m.update(&u);
-            u = m.finalize();
-            for (a, b) in t.iter_mut().zip(u) {
-                *a ^= b;
-            }
-        }
-        chunk.copy_from_slice(&t[..chunk.len()]);
-    }
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password, salt, iterations, out);
     Ok(())
 }
 

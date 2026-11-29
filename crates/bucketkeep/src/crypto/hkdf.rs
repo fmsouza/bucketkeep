@@ -1,32 +1,13 @@
-//! HKDF-SHA256 (RFC 5869).
+//! HKDF-SHA256 (RFC 5869), from RustCrypto's `hkdf`.
 
-use super::hmac::{HmacSha256, hmac_sha256};
 use crate::{Error, Result};
 
 /// Fill `out` with HKDF-SHA256(salt, ikm, info). `out` may be at most 255 × 32 bytes.
 pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) -> Result<()> {
-    if out.len() > 255 * 32 {
-        return Err(Error::invalid("hkdf output length", "at most 8160 bytes"));
-    }
-    let salt = if salt.is_empty() {
-        &[0u8; 32][..]
-    } else {
-        salt
-    };
-    let prk = hmac_sha256(salt, ikm);
-    let mut previous: Option<[u8; 32]> = None;
-    for (counter, chunk) in (1u8..=255).zip(out.chunks_mut(32)) {
-        let mut m = HmacSha256::new(&prk);
-        if let Some(t) = &previous {
-            m.update(t);
-        }
-        m.update(info);
-        m.update(&[counter]);
-        let t = m.finalize();
-        chunk.copy_from_slice(&t[..chunk.len()]);
-        previous = Some(t);
-    }
-    Ok(())
+    let salt = (!salt.is_empty()).then_some(salt);
+    hkdf::Hkdf::<sha2::Sha256>::new(salt, ikm)
+        .expand(info, out)
+        .map_err(|_| Error::invalid("hkdf output length", "at most 8160 bytes"))
 }
 
 #[cfg(test)]

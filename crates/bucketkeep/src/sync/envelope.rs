@@ -97,7 +97,12 @@ impl Keys {
     /// `BK1 ‖ len ‖ write id ‖ ciphertext ‖ tag`, bound to `object_key`. The nonce comes from
     /// the object key and the write id, so callers must never reuse a write id for different
     /// plaintext at the same key ([`Keys::write_id`] derives one from the plaintext).
-    pub(crate) fn seal(&self, object_key: &str, write_id: &str, plaintext: &[u8]) -> Vec<u8> {
+    pub(crate) fn seal(
+        &self,
+        object_key: &str,
+        write_id: &str,
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>> {
         let id = &write_id.as_bytes()[..write_id.len().min(255)];
         let id_text = String::from_utf8_lossy(id);
         let nonce = self.nonce(object_key, &id_text);
@@ -106,14 +111,10 @@ impl Keys {
         out.push(id.len() as u8);
         out.extend_from_slice(id);
         let mut k = key32(&self.enc);
-        out.extend_from_slice(&chacha20poly1305::seal(
-            &k,
-            &nonce,
-            object_key.as_bytes(),
-            plaintext,
-        ));
+        let sealed = chacha20poly1305::seal(&k, &nonce, object_key.as_bytes(), plaintext);
         k.fill(0);
-        out
+        out.extend_from_slice(&sealed?);
+        Ok(out)
     }
 
     /// A write id unique to this plaintext (a keyed hash), so nonces never repeat.
@@ -154,7 +155,9 @@ mod tests {
         // Arrange
         let k = keys();
         // Act
-        let sealed = k.seal("journal/a/1.json", "w1", b"secret path a.txt");
+        let sealed = k
+            .seal("journal/a/1.json", "w1", b"secret path a.txt")
+            .unwrap();
         let opened = k.open("journal/a/1.json", &sealed).unwrap();
         // Assert
         assert_eq!(opened, b"secret path a.txt");
@@ -166,7 +169,7 @@ mod tests {
     fn rejects_object_when_moved_to_another_key() {
         // Arrange
         let k = keys();
-        let sealed = k.seal("journal/a/1.json", "w1", b"data");
+        let sealed = k.seal("journal/a/1.json", "w1", b"data").unwrap();
         // Act
         let out = k.open("journal/a/2.json", &sealed);
         // Assert
@@ -177,7 +180,7 @@ mod tests {
     fn rejects_object_when_a_byte_is_flipped() {
         // Arrange
         let k = keys();
-        let mut sealed = k.seal("k", "w1", b"data");
+        let mut sealed = k.seal("k", "w1", b"data").unwrap();
         let last = sealed.len() - 1;
         sealed[last] ^= 1;
         // Act
@@ -189,7 +192,7 @@ mod tests {
     #[test]
     fn rejects_object_when_key_is_wrong() {
         // Arrange
-        let sealed = keys().seal("k", "w1", b"data");
+        let sealed = keys().seal("k", "w1", b"data").unwrap();
         let other = Keys::derive(&EncryptionKey::from_bytes([8u8; 32]));
         // Act
         let out = other.open("k", &sealed);
@@ -201,7 +204,7 @@ mod tests {
     fn rejects_envelope_when_truncated_at_every_byte() {
         // Arrange
         let k = keys();
-        let sealed = k.seal("k", "write-id", b"some data");
+        let sealed = k.seal("k", "write-id", b"some data").unwrap();
         // Act / Assert
         for n in 0..sealed.len() {
             assert!(k.open("k", &sealed[..n]).is_err(), "{n}");
@@ -213,9 +216,9 @@ mod tests {
         // Arrange
         let k = keys();
         // Act
-        let a = k.seal("k", "w1", b"same");
-        let b = k.seal("k", "w2", b"same");
-        let c = k.seal("k", "w1", b"same");
+        let a = k.seal("k", "w1", b"same").unwrap();
+        let b = k.seal("k", "w2", b"same").unwrap();
+        let c = k.seal("k", "w1", b"same").unwrap();
         // Assert
         assert_ne!(a[a.len() - 20..], b[b.len() - 20..]);
         assert_eq!(a, c);

@@ -1,6 +1,6 @@
 [package]
 name = "bucketkeep"
-description = "Zero-dependency S3 backup and sync engine: revisions, conflict resolution and audit logs over any S3-compatible bucket. Rust library and WebAssembly module."
+description = "S3 backup and sync engine: revisions, conflict resolution and audit logs over any S3-compatible bucket. Rust library and WebAssembly module."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,14 @@ authors.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"
+
+[dependencies]
+sha2 = { workspace = true }
+hmac = { workspace = true }
+hkdf = { workspace = true }
+pbkdf2 = { workspace = true }
+md-5 = { workspace = true }
+chacha20poly1305 = { workspace = true }
 
 [features]
 default = []
