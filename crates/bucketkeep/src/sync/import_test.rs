@@ -918,3 +918,30 @@ fn saves_no_whole_state_per_entry_when_importing_many_entries() {
     assert_eq!(saves, 0, "no whole-state save per entry");
     assert!(appends < 10, "{appends} appends for 20 entries");
 }
+
+#[test]
+fn settles_concurrent_heads_once_when_an_import_leaves_them_and_a_resolver_is_installed() {
+    // Arrange: the older laptop entry arrives after the newer phone one, so it does not
+    // supersede it and both stay heads of the path.
+    let net = net();
+    let opts = ReplicaOptions {
+        resolver: Some(Box::new(crate::sync::resolver::lww())),
+        ..ReplicaOptions::default()
+    };
+    let mut importer = open_with(&net, "importer", opts);
+    let entries = vec![
+        file("a.txt", "phone-late", "phone", 7),
+        file("a.txt", "laptop-early", "laptop", 3),
+    ];
+    importer.import("legacy", entries.into_iter()).unwrap();
+    // Act
+    let first = importer.sync().unwrap();
+    let second = importer.sync().unwrap();
+    // Assert
+    assert_eq!(first.settled.len(), 1);
+    assert_eq!(first.settled[0].path.as_str(), "a.txt");
+    assert_eq!(first.conflicts_resolved, 1);
+    assert!(second.settled.is_empty());
+    assert!(importer.conflicts().is_empty());
+    assert_eq!(importer.get("a.txt").unwrap(), b"phone-late");
+}
