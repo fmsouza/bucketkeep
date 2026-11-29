@@ -432,3 +432,63 @@ fn refuses_prepare_when_plain_http_targets_remote_host() {
     assert_eq!(err_kind(&refused), "invalid_input");
     assert!(ok(&allowed).get("url").is_some());
 }
+
+#[test]
+fn lists_clients_when_options_name_them_and_forgets_own_record() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(
+        &mut api,
+        "a",
+        r#","options":{"client_info":{"name":"iPad","platform":"ios","app_version":"1.0"}}"#,
+    );
+    let b = open(
+        &mut api,
+        "b",
+        r#","options":{"client_info":{"name":"Mac","platform":"macos","app_version":"2.0"}}"#,
+    );
+    for h in [a, b] {
+        ok(&call(
+            &mut api,
+            "replica.sync",
+            &format!(r#"{{"handle":{h}}}"#),
+        ));
+    }
+    // Act
+    let listed = call(&mut api, "replica.clients", &format!(r#"{{"handle":{a}}}"#));
+    ok(&call(
+        &mut api,
+        "replica.forget_client",
+        &format!(r#"{{"handle":{b}}}"#),
+    ));
+    let after = call(&mut api, "replica.clients", &format!(r#"{{"handle":{a}}}"#));
+    // Assert
+    let rows = ok(&listed).as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let mac = rows
+        .iter()
+        .find(|r| r.get("id").and_then(Value::as_str) == Some("b"))
+        .unwrap();
+    assert_eq!(mac.get("name").and_then(Value::as_str), Some("Mac"));
+    assert_eq!(mac.get("platform").and_then(Value::as_str), Some("macos"));
+    assert_eq!(mac.get("app_version").and_then(Value::as_str), Some("2.0"));
+    assert!(mac.get("last_seen_ms").and_then(Value::as_u64).unwrap() >= T0);
+    assert_eq!(ok(&after).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn rejects_open_when_client_info_has_no_name() {
+    // Arrange
+    let (mut api, _) = api();
+    // Act
+    let v = call(
+        &mut api,
+        "replica.open",
+        &format!(
+            r#"{{"config":{},"options":{{"client_info":{{"platform":"ios"}}}}}}"#,
+            config("a")
+        ),
+    );
+    // Assert
+    assert_eq!(err_kind(&v), "invalid_input");
+}
