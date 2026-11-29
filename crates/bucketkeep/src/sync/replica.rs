@@ -9,6 +9,7 @@ use crate::json::{self, Value};
 use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
 use crate::{Error, Result};
 
+use super::clients::ClientInfo;
 use super::conflict::{self, Policy, Resolution};
 use super::envelope::{EncryptionKey, Keys};
 use super::fold::{Conflict, State, equivalent};
@@ -51,6 +52,12 @@ pub struct ReplicaOptions {
     /// [`SyncReport::skipped`]; its commit is never applied. A *missing* entry is still waited
     /// for. Off by default: skipping loses that commit's changes.
     pub skip_damaged: bool,
+    /// Publish this replica's name, platform and app version for other clients to list
+    /// ([`Replica::clients`]). Written to `.bucketkeep/clients/<client>.json` (sealed when
+    /// encrypted) on the first sync after open, whenever it changes, and on every push that
+    /// pushed something, stamped with the server time. A failed write never fails the sync; the
+    /// next push retries it. `None` writes nothing.
+    pub client_info: Option<ClientInfo>,
 }
 
 impl Default for ReplicaOptions {
@@ -65,6 +72,7 @@ impl Default for ReplicaOptions {
             oplog: false,
             mirror: false,
             skip_damaged: false,
+            client_info: None,
         }
     }
 }
@@ -166,6 +174,12 @@ pub(super) struct Local {
     pub(super) conditional: Option<bool>,
     pub(super) adopted: bool,
     pub(super) mirrored: BTreeMap<LogicalPath, RevId>,
+    /// The namespace this state belongs to (`None` for state saved before ids existed).
+    namespace: Option<String>,
+    /// The endpoint and bucket the state last ran against (`None` for older state).
+    origin: Option<String>,
+    /// The prefix the state was saved for, when it differs from the one now opened (not saved).
+    rehomed_from: Option<String>,
     /// Journal entries stepped over because they were unreadable (see
     /// [`ReplicaOptions::skip_damaged`]).
     pub(super) skipped: BTreeSet<(ClientId, u64)>,
@@ -183,6 +197,9 @@ impl Default for Local {
             conditional: None,
             adopted: false,
             mirrored: BTreeMap::new(),
+            namespace: None,
+            origin: None,
+            rehomed_from: None,
             skipped: BTreeSet::new(),
         }
     }
@@ -205,6 +222,8 @@ pub struct Replica<T: Transport, S: StateStore> {
     pub(super) persist: super::persist::Persist,
     /// Set while [`Replica::batch`] runs: staging then defers its save and marker.
     pub(super) batch: Option<super::batch::BatchState>,
+    /// The client info last written to the bucket by this session.
+    pub(super) client_written: Option<ClientInfo>,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -294,9 +313,20 @@ impl Local {
         if v.get("v").and_then(Value::as_u64) != Some(STATE_FORMAT) {
             return Err(Error::State("unsupported state format".into()));
         }
-        if v.get("client").and_then(Value::as_str) != Some(client.as_str())
-            || v.get("prefix").and_then(Value::as_str) != Some(prefix)
-        {
+        let saved_prefix = v.get("prefix").and_then(Value::as_str);
+        // A state with a namespace id may be re-homed to another prefix (the id is checked
+        // against the bucket on open); one without cannot be told apart from a stranger's.
+        let has_namespace = v.get("namespace").and_then(Value::as_str).is_some();
+        let rehomed_from = match saved_prefix {
+            Some(p) if p == prefix => None,
+            Some(p) if has_namespace => Some(p.to_string()),
+            _ => {
+                return Err(Error::State(
+                    "the state belongs to another client or namespace".into(),
+                ));
+            }
+        };
+        if v.get("client").and_then(Value::as_str) != Some(client.as_str()) {
             return Err(Error::State(
                 "the state belongs to another client or namespace".into(),
             ));
@@ -340,6 +370,7 @@ impl Local {
                 })
                 .collect::<Result<_>>()?,
             skipped,
+            rehomed_from,
             ..Self::default()
         };
         local.set_scalars(v)?;
@@ -351,6 +382,14 @@ impl Local {
     /// flags (the large collections are saved whole or as changes).
     pub(super) fn scalar_pairs(&self) -> Vec<(&'static str, Value)> {
         vec![
+            (
+                "namespace",
+                self.namespace.as_deref().map_or(Value::Null, Value::from),
+            ),
+            (
+                "origin",
+                self.origin.as_deref().map_or(Value::Null, Value::from),
+            ),
             ("hlc", Value::from(self.hlc.encode())),
             ("next_seq", Value::from(self.next_seq)),
             ("next_rev", Value::from(self.next_rev)),
@@ -399,6 +438,11 @@ impl Local {
                     .to_string(),
             }),
         };
+        self.namespace = v
+            .get("namespace")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        self.origin = v.get("origin").and_then(Value::as_str).map(str::to_string);
         self.hlc = Hlc::decode(v.get("hlc").and_then(Value::as_str).unwrap_or(""))?;
         self.next_seq = get_u64(v, "next_seq")?;
         self.next_rev = get_u64(v, "next_rev")?;
@@ -409,12 +453,27 @@ impl Local {
     }
 }
 
+fn parse_format(body: &[u8]) -> Result<Value> {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|t| json::parse(t).ok())
+        .ok_or_else(|| Error::Unsupported("format.json is unreadable".into()))
+}
+
+fn namespace_id_of(doc: &Value) -> Option<String> {
+    doc.get("namespace_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 const KEY_CHECK: &[u8] = b"bucketkeep key check";
 
-fn format_doc(keys: Option<&Keys>, key: &str) -> Result<String> {
+fn format_doc(keys: Option<&Keys>, key: &str, namespace_id: &str) -> Result<String> {
     let mut pairs = vec![
         ("format", Value::from(LAYOUT_FORMAT)),
         ("engine", Value::from("bucketkeep")),
+        ("namespace_id", Value::from(namespace_id)),
         ("encrypted", Value::from(keys.is_some())),
     ];
     if let Some(k) = keys {
@@ -480,8 +539,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             log_seq: 0,
             persist,
             batch: None,
+            client_written: None,
         };
-        r.check_format()?;
+        let found = r.check_format()?;
+        r.bind_namespace(found)?;
+        let origin = format!("{}\n{}", r.s3.config().endpoint(), r.s3.config().bucket());
+        if r.local.origin.as_deref().is_some_and(|o| o != origin) {
+            // Another store may not honour conditional writes: probe it again.
+            r.local.conditional = None;
+        }
+        r.local.origin = Some(origin);
         if r.local.conditional.is_none() {
             r.local.conditional = Some(r.probe_conditional()?);
         }
@@ -500,6 +567,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// This replica's client id.
     pub fn client_id(&self) -> &ClientId {
         &self.client
+    }
+
+    /// The id of the namespace this replica belongs to: it lives in `format.json`, survives
+    /// copying the namespace to another prefix or bucket, and is what local state is bound to.
+    pub fn namespace_id(&self) -> &str {
+        self.local.namespace.as_deref().unwrap_or_default()
     }
 
     /// The options.
@@ -593,37 +666,150 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    fn check_format(&mut self) -> Result<()> {
+    /// Check `format.json` (creating it in a new namespace) and return the namespace id.
+    fn check_format(&mut self) -> Result<Option<String>> {
         let key = self.key("format.json");
-        let body = match self.s3.get_object(GetObject::new(key.as_str())) {
-            Ok(out) => out.body,
+        let (body, etag) = match self.s3.get_object(GetObject::new(key.as_str())) {
+            Ok(out) => (out.body, Some(out.etag)),
+            Err(Error::NotFound(_)) if self.local.namespace.is_some() => {
+                // Never start a new namespace for state that belongs to an existing one.
+                return Err(Error::State(format!(
+                    "there is no namespace at `{}` for the local state to continue",
+                    self.opts.prefix
+                )));
+            }
             Err(Error::NotFound(_)) => {
-                let doc = format_doc(self.keys.as_ref(), &key)?;
+                let id = self.new_namespace_id();
+                let doc = format_doc(self.keys.as_ref(), &key, &id)?;
                 let mut put = PutObject::new(key.as_str(), doc.into_bytes());
                 put.if_none_match = Some("*".into());
                 put.content_type = Some("application/json".into());
                 match self.s3.put_object(put) {
-                    Ok(_) => return Ok(()),
+                    Ok(_) => return Ok(Some(id)),
                     // Someone else created it first: check theirs.
                     Err(Error::Precondition) => {
-                        self.s3.get_object(GetObject::new(key.as_str()))?.body
+                        let out = self.s3.get_object(GetObject::new(key.as_str()))?;
+                        (out.body, Some(out.etag))
                     }
                     Err(e) => return Err(e),
                 }
             }
             Err(e) => return Err(e),
         };
-        let doc = String::from_utf8(body)
-            .ok()
-            .and_then(|t| json::parse(&t).ok())
-            .ok_or_else(|| Error::Unsupported("format.json is unreadable".into()))?;
+        let doc = parse_format(&body)?;
         match doc.get("format").and_then(Value::as_u64) {
-            Some(LAYOUT_FORMAT) => self.check_key(&doc, &key),
-            Some(n) => Err(Error::Unsupported(format!(
-                "bucket layout {n} is newer than this engine ({LAYOUT_FORMAT})"
-            ))),
-            None => Err(Error::Unsupported("format.json has no format".into())),
+            Some(LAYOUT_FORMAT) => self.check_key(&doc, &key)?,
+            Some(n) => {
+                return Err(Error::Unsupported(format!(
+                    "bucket layout {n} is newer than this engine ({LAYOUT_FORMAT})"
+                )));
+            }
+            None => return Err(Error::Unsupported("format.json has no format".into())),
         }
+        match namespace_id_of(&doc) {
+            Some(id) => Ok(Some(id)),
+            None => self.assign_namespace_id(&key, &doc, etag),
+        }
+    }
+
+    /// A namespace created before ids existed gets one on first open: the `format.json` it
+    /// has is rewritten with `If-Match` on the ETag just read, so of several replicas opening
+    /// it at once one write lands and the rest adopt the winner's id (read back below). If the
+    /// store refuses the write (read-only credentials) the replica still opens, without an id.
+    fn assign_namespace_id(
+        &mut self,
+        key: &str,
+        doc: &Value,
+        etag: Option<String>,
+    ) -> Result<Option<String>> {
+        let mine = self.new_namespace_id();
+        let mut pairs: Vec<(String, Value)> = doc.as_object().unwrap_or_default().to_vec();
+        pairs.push(("namespace_id".into(), Value::from(mine.as_str())));
+        let mut put = PutObject::new(key, Value::object(pairs).to_json().into_bytes());
+        put.if_match = etag.filter(|e| !e.is_empty());
+        put.content_type = Some("application/json".into());
+        match self.s3.put_object(put) {
+            Ok(_) | Err(Error::Precondition) => {}
+            Err(Error::Service(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let out = self.s3.get_object(GetObject::new(key))?;
+        // Whatever is there now is the id; never one that was not written.
+        Ok(namespace_id_of(&parse_format(&out.body)?))
+    }
+
+    /// An id unique to this creation: no randomness is available everywhere the library runs,
+    /// so it hashes who is creating what and when.
+    fn new_namespace_id(&self) -> String {
+        let seed = format!(
+            "bucketkeep namespace\n{}\n{}\n{}\n{}\n{}",
+            self.s3.config().endpoint(),
+            self.s3.config().bucket(),
+            self.opts.prefix,
+            self.client,
+            self.s3.clock().now_ms(),
+        );
+        sha_hex(seed.as_bytes())[..32].to_string()
+    }
+
+    /// Tie the local state to the namespace found in the bucket: adopt it when the state has
+    /// none yet, refuse a different one, and check a re-homed namespace has not fallen behind.
+    fn bind_namespace(&mut self, found: Option<String>) -> Result<()> {
+        match (self.local.namespace.clone(), found) {
+            (Some(expected), Some(found)) if expected != found => {
+                return Err(Error::NamespaceMismatch { expected, found });
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+            (None, Some(found)) => self.local.namespace = Some(found),
+            (Some(_), None) if self.local.rehomed_from.is_some() => {
+                return Err(Error::State(
+                    "the namespace has no id yet, so the local state cannot be matched to it"
+                        .into(),
+                ));
+            }
+            (Some(_), None) => {}
+        }
+        if let Some(from) = self.local.rehomed_from.take() {
+            self.check_not_behind(&from)?;
+            // The saved blob still names the old prefix: rewrite it whole.
+            self.persist.force_full = true;
+        }
+        Ok(())
+    }
+
+    /// After re-homing, every journal the local cursors point at must exist here (or be
+    /// covered by a snapshot): otherwise the copy is older than what this replica has seen and
+    /// would hand out sequence numbers that were already used.
+    fn check_not_behind(&mut self, from: &str) -> Result<()> {
+        let cursors: Vec<(ClientId, u64)> = self
+            .local
+            .cursors
+            .iter()
+            .filter(|(_, s)| **s > 0)
+            .map(|(c, s)| (c.clone(), *s))
+            .collect();
+        let mut snap = None;
+        for (c, seq) in cursors {
+            let key = self.journal_key(&c, seq);
+            if !self.s3.list_all(&key, None)?.is_empty() {
+                continue;
+            }
+            let snapshot = match &snap {
+                Some(s) => s,
+                None => snap.insert(self.newest_snapshot()?),
+            };
+            let covered = snapshot
+                .as_ref()
+                .is_some_and(|s| s.cursors.get(&c).copied().unwrap_or(0) >= seq);
+            if !covered {
+                return Err(Error::State(format!(
+                    "the namespace at `{}` is behind the local state saved for `{from}`: \
+                     the journal of `{c}` ends before entry {seq}",
+                    self.opts.prefix
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn check_key(&self, doc: &Value, key: &str) -> Result<()> {
@@ -1488,6 +1674,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             let key = self.staged_key(&self.client.clone());
             self.s3.delete_object(&key, None)?;
         }
+        // Best effort: the commits are already durable, and a record that failed to write is
+        // retried by the next push.
+        let _ = self.publish_client(report.pushed > 0);
         Ok(report)
     }
 

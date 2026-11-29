@@ -187,19 +187,45 @@ writes where the store supports them), so only one replica does maintenance at a
 | `oplog` | `false` | Write a JSON-lines log of every S3 call and engine operation under `.bucketkeep/logs/<client>/<session>/`. Never headers, credentials or content. |
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
 | `skip_damaged` | `false` | Step over a journal entry that is present but unreadable (corrupt, fails decryption, wrong client or sequence) instead of retrying it forever. It is recorded in the local state and listed once in `SyncReport::skipped`; that commit's changes are lost. Missing entries are still waited for. |
+| `client_info` | none | `ClientInfo { name, platform, app_version }`. Published to `.bucketkeep/clients/<client>.json` (sealed when encrypted) on the first sync after open, whenever it changes, and on each push that pushed something, with the server time as `last_seen`. `Replica::clients()` lists every client's record; `Replica::forget_client()` removes your own. A failed record write never fails the sync (the next push retries it). Compaction and GC leave these records alone. |
 
 ### Bucket layout
 
 ```
 <prefix>/.bucketkeep/
-  format.json                       layout version, encryption marker
+  format.json                       layout version, namespace id, encryption marker
   journal/<client>/<seq>.json       commits, one sequence per client
   blobs/<aa>/<content id>           content chunks
   snapshots/<hlc>-<client>.json     folded state + journal cursors
   leases/<name>.json                maintenance leases
   staged/<client>.json              chunks uploaded but not yet pushed (kept by gc)
+  clients/<client>.json             name, platform, app version, last seen (optional)
   logs/<client>/<session>/<n>.jsonl operation log (optional)
 ```
+
+### Finding and moving namespaces
+
+`bucketkeep::sync::namespaces(&mut s3, "team/")` returns every prefix under the root that holds
+a `.bucketkeep/format.json` (`["team/a", "team/b"]`; `""` is the bucket root). It runs one
+delimiter listing per directory with pagination, searches up to 16 levels deep and does not
+look inside a namespace, so a namespace nested in another is not reported.
+
+Each namespace has a stable id in `format.json`, made when it is created (`Replica::namespace_id`).
+A namespace created before ids existed gets one the first time a replica opens it: `format.json`
+is rewritten with `If-Match` on the ETag just read, and a replica that loses the race adopts the
+winner's id. Local state remembers the id, which lets it follow a namespace that was copied to
+another prefix, bucket or endpoint: open it with the new `prefix` and the same state, and the
+replica continues from its cursors, staged revisions and folded state without re-uploading
+anything that already exists. Opening fails with `Error::NamespaceMismatch { expected, found }`
+when the bucket holds a different namespace (also at the same prefix), and with `Error::State`
+when the copy is behind the state (a journal the cursors point at is missing and no snapshot
+covers it). State saved before ids existed still opens at its own prefix and learns the id,
+but cannot be re-homed. If the credentials cannot write `format.json`, an old namespace still
+opens, without an id. A copy that is kept alongside the original shares its id; the engine
+cannot tell which one diverged, so move a namespace rather than forking it. When the endpoint
+or bucket differs from the one the state last ran against, conditional-write support is probed
+again. Encrypted namespaces cannot be moved by copying objects, because every
+sealed object is bound to its key.
 
 ## Syncing a folder
 
@@ -246,6 +272,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `version` | none |
 | `s3.prepare` | `config`, `now_ms`, `request {method, key?, query, headers, body_b64?}`: returns the signed request, no host call |
 | `s3.parse` | `response {status, headers, body_b64}`, `error_in_body?`: maps S3 errors |
+| `namespaces` | `config`, `root_prefix?` → `{namespaces: [prefix, …]}` |
 | `replica.open` | `config`, `options?`, `state_b64?` → `{handle}` |
 | `replica.put` / `put_dir` / `put_symlink` | `handle, path, data_b64 / target, mtime_ms?, mode?, meta?` → `{rev}` |
 | `replica.put_many` | `handle, entries: [{path, data_b64, mtime_ms?, mode?, meta?}]` → `{revs}`: one save for all |
@@ -254,6 +281,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `replica.delete` / `rename` / `restore` | `handle, path / from, to / path, rev` |
 | `replica.conflicts` / `resolve` | `handle` / `handle, path, choice: {"keep": rev} \| {"write_b64": …} \| "keep_both"` |
 | `replica.pull` / `push` / `sync` / `pending` | `handle` |
+| `replica.clients` / `forget_client` | `handle` → `[{id, name, platform, app_version, last_seen_ms}]` / `handle` (set `options.client_info {name, platform?, app_version?}` to publish a record) |
 | `replica.compact` / `gc` | `handle, keep_last?, keep_newer_than_ms?` / `handle, grace_ms` |
 | `replica.export_state` / `close` | `handle` |
 

@@ -124,6 +124,36 @@ fn open(net: &Net, id: &str, store: CountingStore) -> Replica<MemoryS3, Counting
     Replica::open(s3, ReplicaOptions::default(), store).unwrap()
 }
 
+fn open_with(
+    net: &Net,
+    id: &str,
+    opts: ReplicaOptions,
+    store: CountingStore,
+) -> Replica<MemoryS3, CountingStore> {
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "sk"),
+    )
+    .unwrap();
+    let s3 = S3Client::with_clock(config, net.server.clone(), net.clock.clone());
+    Replica::open(s3, opts, store).unwrap()
+}
+
+fn at(prefix: &str) -> ReplicaOptions {
+    ReplicaOptions {
+        prefix: prefix.into(),
+        ..ReplicaOptions::default()
+    }
+}
+
+/// The last record appended to the log, as text.
+fn last_record(store: &CountingStore) -> String {
+    let log = store.inner().log.last().cloned().unwrap();
+    String::from_utf8(log).unwrap()
+}
+
 fn many(n: usize) -> Vec<(String, Vec<u8>, PutOptions)> {
     (0..n)
         .map(|i| {
@@ -415,6 +445,109 @@ fn pull_one_commit_into_big_state(paths: usize) -> (CountingStore, usize) {
     assert_eq!(report.pulled, 1);
     assert!(a.stat("from-b").is_some());
     (counting, base)
+}
+
+#[test]
+fn keeps_skipped_entries_when_state_is_appended_and_reopened() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a", CountingStore::without_log());
+    for p in ["one", "two", "three"] {
+        a.put(p, p.as_bytes(), PutOptions::default()).unwrap();
+        a.sync().unwrap();
+    }
+    net.server.corrupt(
+        "bkt",
+        ".bucketkeep/journal/a/0000000000000002.json",
+        b"{ not json".to_vec(),
+    );
+    let skipping = ReplicaOptions {
+        skip_damaged: true,
+        ..ReplicaOptions::default()
+    };
+    let store = CountingStore::with_log();
+    let mut b = open_with(&net, "b", skipping.clone(), store.clone());
+    // Act
+    let first = b.sync().unwrap();
+    drop(b);
+    let mut again = open_with(&net, "b", skipping, store.deep_copy());
+    let second = again.sync().unwrap();
+    // Assert
+    assert_eq!(first.skipped.len(), 1, "{first:?}");
+    assert_eq!(
+        store.inner().saves,
+        1,
+        "the skip was appended, not saved whole"
+    );
+    assert!(last_record(&store).contains("skip"));
+    assert!(
+        second.skipped.is_empty() && second.gaps.is_empty(),
+        "{second:?}"
+    );
+    assert_eq!(again.list("").len(), 2);
+}
+
+#[test]
+fn keeps_namespace_and_origin_when_state_is_appended_and_reopened() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open_with(&net, "a", at("a"), store.clone());
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    let id = a.namespace_id().to_string();
+    drop(a);
+    // Act
+    let mut again = open_with(&net, "a", at("a"), store.deep_copy());
+    again.put("two", b"2", PutOptions::default()).unwrap();
+    // Assert
+    assert!(!id.is_empty());
+    assert_eq!(again.namespace_id(), id);
+    let record = last_record(&store);
+    assert!(
+        record.contains(&format!("\"namespace\":\"{id}\"")),
+        "{record}"
+    );
+    assert!(
+        record.contains("\"origin\":\"http://127.0.0.1:9000"),
+        "{record}"
+    );
+    assert_eq!(store.inner().saves, 1);
+}
+
+#[test]
+fn rewrites_state_whole_when_replica_is_rehomed_then_appends_survive_reopen() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open_with(&net, "a", at("a"), store.clone());
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    a.put("two", b"2", PutOptions::default()).unwrap();
+    let id = a.namespace_id().to_string();
+    drop(a);
+    let moved = self::net();
+    for key in net.server.keys("bkt") {
+        if let Some(rest) = key.strip_prefix("a/") {
+            let data = net.server.object("bkt", &key).unwrap();
+            moved.server.insert("bkt", &format!("b/{rest}"), data);
+        }
+    }
+    let copy = store.deep_copy();
+    // Act
+    let mut b = open_with(&moved, "a", at("b"), copy.clone());
+    b.put("three", b"3", PutOptions::default()).unwrap();
+    drop(b);
+    let again = open_with(&moved, "a", at("b"), copy.deep_copy());
+    // Assert
+    let base = String::from_utf8(copy.inner().base.clone().unwrap()).unwrap();
+    assert!(
+        base.contains("\"prefix\":\"b\""),
+        "re-homing rewrote the blob"
+    );
+    assert!(copy.inner().saves >= 1);
+    assert_eq!(again.namespace_id(), id);
+    assert_eq!(again.list("").len(), 3);
+    assert_eq!(again.pending(), 2);
 }
 
 #[test]

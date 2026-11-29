@@ -159,6 +159,15 @@ const got = unb64(ok('replica.get', { handle: b, path: 'notes/hello.txt' }).data
 assert.deepEqual(got, payload);
 assert.deepEqual(ok('replica.list', { handle: b, prefix: '' }).map((e) => e.path), ['notes/hello.txt']);
 
+// namespaces are discovered under a prefix, and the replica reports its id
+assert.deepEqual(ok('namespaces', { config: config('a'), root_prefix: '' }).namespaces, ['']);
+const c = ok('replica.open', { config: config('a'), options: { prefix: 'team/c' } }).handle;
+assert.deepEqual(
+  ok('namespaces', { config: config('a'), root_prefix: 'team/' }).namespaces,
+  ['team/c'],
+);
+ok('replica.close', { handle: c });
+
 // errors are values, not traps
 assert.equal(call('replica.get', { handle: b, path: 'missing' }).error.kind, 'not_found');
 assert.equal(call('nope').error.kind, 'invalid_input');
