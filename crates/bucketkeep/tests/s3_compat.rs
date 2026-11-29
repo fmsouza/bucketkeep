@@ -8,7 +8,7 @@
     reason = "test helpers fail the test on any error"
 )]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bucketkeep::http::{HttpRequest, Method, StdTransport, StdTransportOptions, Transport, Url};
@@ -16,8 +16,8 @@ use bucketkeep::s3::{
     Config, CopyObject, Credentials, GetObject, PutObject, S3Client, UploadOptions,
 };
 use bucketkeep::sync::{
-    ClientId, CompactOptions, EncryptionKey, ImportEntry, ImportOutcome, MemoryStateStore, Policy,
-    PutOptions, Replica, ReplicaOptions,
+    ChunkParams, ClientId, CompactOptions, EncryptionKey, ImportEntry, ImportOutcome,
+    MemoryStateStore, Policy, PutOptions, Replica, ReplicaOptions,
 };
 use bucketkeep::time::{Clock, SystemClock};
 use bucketkeep::{CancelToken, Phase, ProgressEvent};
@@ -257,7 +257,15 @@ fn streams_a_file_with_progress_when_server_is_s3_compatible() {
     let bucket = fresh_bucket(&s);
     let steps = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&steps);
-    let opts = ReplicaOptions::default().with_progress(Arc::new(move |e: &ProgressEvent| {
+    let opts = ReplicaOptions {
+        chunk_params: ChunkParams {
+            min: 64 * 1024,
+            avg: 256 * 1024,
+            max: 512 * 1024,
+        },
+        ..ReplicaOptions::default()
+    }
+    .with_progress(Arc::new(move |e: &ProgressEvent| {
         if e.op == "put_reader" {
             sink.lock().unwrap().push(e.done);
         }
@@ -292,10 +300,16 @@ fn resumes_without_duplicating_commits_when_a_sync_is_cancelled() {
     let bucket = fresh_bucket(&s);
     let cancel = CancelToken::new();
     let raiser = cancel.clone();
+    // Once: the app that cancelled lets the retry run.
+    let fired = AtomicBool::new(false);
     let opts = ReplicaOptions::default()
         .with_cancel(cancel.clone())
         .with_progress(Arc::new(move |e: &ProgressEvent| {
-            if e.phase == Phase::PushCommit && e.done == 0 && e.path.contains("/journal/") {
+            if e.phase == Phase::PushCommit
+                && e.done == 0
+                && e.path.contains("/journal/")
+                && !fired.swap(true, Ordering::SeqCst)
+            {
                 raiser.cancel();
             }
         }));
@@ -308,7 +322,7 @@ fn resumes_without_duplicating_commits_when_a_sync_is_cancelled() {
     let again = a.sync();
     // Assert
     assert_eq!(stopped.map(|_| ()), Err(bucketkeep::Error::Cancelled));
-    assert!(resumed.is_ok() && again.is_ok());
+    assert!(resumed.is_ok() && again.is_ok(), "{resumed:?} / {again:?}");
     let journal = client(&s, "probe", &bucket)
         .list_all(".bucketkeep/journal/a/", None)
         .unwrap();
