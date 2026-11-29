@@ -4,6 +4,9 @@
 //! parses responses, and a [`http::Transport`] moves the bytes.
 #![forbid(unsafe_code)]
 
+pub mod crypto;
 mod error;
+mod secret;
 
 pub use error::{Error, Result, ServiceError};
+pub use secret::Secret;
