@@ -1,7 +1,7 @@
 //! Staging many changes with one save: [`Replica::put_many`] and [`Replica::batch`].
 
-use crate::Result;
 use crate::http::Transport;
+use crate::{Phase, Result};
 
 use super::{LogicalPath, Origin, PutOptions, Replica, RevId, StateStore};
 
@@ -63,6 +63,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// when that matters, as [`Replica::put_many`] does. A panic inside `f` leaves the replica
     /// deferring its saves until the next batch.
     pub fn batch<R>(&mut self, f: impl FnOnce(&mut Batch<'_, T, S>) -> Result<R>) -> Result<R> {
+        self.operation("batch", "", Phase::Stage, |r| r.batch_inner(f))
+    }
+
+    fn batch_inner<R>(&mut self, f: impl FnOnce(&mut Batch<'_, T, S>) -> Result<R>) -> Result<R> {
         self.batch = Some(BatchState::default());
         // One feed append for the whole batch, not one per staged call.
         let owned = self.begin_batch();
@@ -79,7 +83,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     pub(super) fn flush_batch(&mut self) -> Result<()> {
         let done = self.batch.take().unwrap_or_default();
         let marked = if done.chunks_dirty {
-            self.write_staged_marker(&[])
+            // Even after a cancellation: the staged revisions stay, so their chunks must be
+            // listed before garbage collection can look.
+            self.uncancellable(|r| r.write_staged_marker(&[]))
         } else {
             Ok(())
         };
@@ -97,14 +103,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         &mut self,
         entries: &[(P, D, PutOptions)],
     ) -> Result<Vec<RevId>> {
-        for (path, _, _) in entries {
-            LogicalPath::new(path.as_ref())?;
-        }
-        self.batch(|b| {
-            entries
-                .iter()
-                .map(|(p, d, o)| b.put(p.as_ref(), d.as_ref(), o.clone()))
-                .collect()
+        self.operation("put_many", "", Phase::Stage, |r| {
+            for (path, _, _) in entries {
+                LogicalPath::new(path.as_ref())?;
+            }
+            r.batch_inner(|b| {
+                entries
+                    .iter()
+                    .map(|(p, d, o)| b.put(p.as_ref(), d.as_ref(), o.clone()))
+                    .collect()
+            })
         })
     }
 }

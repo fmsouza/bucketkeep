@@ -316,7 +316,7 @@ impl<T: Transport> S3Client<T> {
         let result = self.upload_parts(key, &id, body, opts);
         if result.is_err() {
             // Best effort: the original error is what the caller needs to see.
-            let _ = self.abort_multipart_upload(key, &id);
+            let _ = self.uncancellable(|c| c.abort_multipart_upload(key, &id));
         }
         result
     }

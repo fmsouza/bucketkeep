@@ -1,5 +1,7 @@
 //! When and how long to wait before retrying a failed request.
 
+use crate::{CancelToken, Result};
+
 /// Exponential backoff with jitter. Only retryable failures (transport errors, throttling,
 /// 5xx) of requests that are safe to repeat are retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,10 +49,28 @@ impl RetryPolicy {
     }
 }
 
+/// The longest a wait goes without looking at the cancel token.
+pub const CANCEL_SLICE_MS: u64 = 25;
+
 /// Waits between attempts. Hosts without threads (WASM) supply their own or use [`NoSleep`].
 pub trait Sleeper: Send {
     /// Block for `ms` milliseconds.
     fn sleep_ms(&mut self, ms: u64);
+
+    /// Block for `ms` milliseconds, or until `cancel` is raised, which fails with
+    /// [`Error::Cancelled`](crate::Error::Cancelled) within [`CANCEL_SLICE_MS`] of the raise.
+    /// The default waits in slices of that length through [`Sleeper::sleep_ms`]; a sleeper that
+    /// can be woken (a condition variable, a host timer) may override it.
+    fn sleep_cancellable(&mut self, ms: u64, cancel: &CancelToken) -> Result<()> {
+        let mut left = ms;
+        while left > 0 {
+            cancel.check()?;
+            let slice = left.min(CANCEL_SLICE_MS);
+            self.sleep_ms(slice);
+            left -= slice;
+        }
+        cancel.check()
+    }
 }
 
 /// Does not wait (tests, and hosts that pace retries themselves).
@@ -59,6 +79,10 @@ pub struct NoSleep;
 
 impl Sleeper for NoSleep {
     fn sleep_ms(&mut self, _ms: u64) {}
+
+    fn sleep_cancellable(&mut self, _ms: u64, cancel: &CancelToken) -> Result<()> {
+        cancel.check()
+    }
 }
 
 /// Sleeps the current thread.

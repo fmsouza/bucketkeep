@@ -1,13 +1,14 @@
 //! A replica: a local view of the bucket's revisions that reads, writes and syncs.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
 
 use crate::crypto::sha256;
 use crate::encoding::hex;
 use crate::http::Transport;
 use crate::json::{self, Value};
 use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
-use crate::{Error, Result};
+use crate::{CallOptions, Error, Phase, Result};
 
 use super::changes::{Change, Cursor, Feed, Origin, Tracker, visible_of};
 use super::clients::ClientInfo;
@@ -31,6 +32,8 @@ const STATE_FORMAT: u64 = 1;
 pub const DEFAULT_CHANGE_FEED_LIMIT: usize = 10_000;
 /// A reused blob older than this is rewritten (half of the shortest GC grace period).
 const BLOB_REFRESH_MS: u64 = super::maintenance::MIN_GC_GRACE_MS / 2;
+/// The most a read reserves up front for content of a size its record claims.
+const MAX_PREALLOC: u64 = 64 * 1024 * 1024;
 
 /// How a replica behaves.
 pub struct ReplicaOptions {
@@ -74,6 +77,20 @@ pub struct ReplicaOptions {
     /// oldest are dropped past it, and a cursor older than what is kept is refused with
     /// [`Error::CursorExpired`]. `0` keeps nothing.
     pub change_feed_limit: usize,
+    /// Where the replica reports progress and what stops it. Both do nothing by default.
+    ///
+    /// Every operation of the replica that works on the bucket or stages a change reports at
+    /// least one [`ProgressEvent`](crate::ProgressEvent) (the methods that only read local state
+    /// do no I/O and report nothing):
+    /// each file reports per chunk and at its end, and journal entries, commits and snapshots
+    /// report as they move. The requests the replica sends are not reported separately (they
+    /// would repeat the same bytes); give the [`S3Client`] its own receiver to see those.
+    ///
+    /// Raising the token stops every operation with [`Error::Cancelled`]: before each request,
+    /// between chunks, inside the transport while bytes move and during retry back-off. The
+    /// replica also installs it in its S3 client, next to the client's own token: either stops it.
+    /// Staged changes and the outbox are left as they were, so the next call carries on.
+    pub call: CallOptions,
 }
 
 impl std::fmt::Debug for ReplicaOptions {
@@ -110,7 +127,24 @@ impl Default for ReplicaOptions {
             skip_damaged: false,
             client_info: None,
             change_feed_limit: DEFAULT_CHANGE_FEED_LIMIT,
+            call: CallOptions::default(),
         }
+    }
+}
+
+impl ReplicaOptions {
+    /// Builder: report progress to `progress`.
+    #[must_use]
+    pub fn with_progress(mut self, progress: std::sync::Arc<dyn crate::Progress>) -> Self {
+        self.call.progress = progress;
+        self
+    }
+
+    /// Builder: stop when `cancel` is raised.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: crate::CancelToken) -> Self {
+        self.call.cancel = cancel;
+        self
     }
 }
 
@@ -280,6 +314,11 @@ pub struct Replica<T: Transport, S: StateStore> {
     /// write stays a fork in the fold, and this is what keeps it from being decided and
     /// reported again. Kept in memory: after a restart it is decided once more.
     settled_heads: BTreeMap<LogicalPath, Vec<RevId>>,
+    /// The cancel token the S3 client came with; the client runs on this or the replica's.
+    pub(super) client_cancel: crate::CancelToken,
+    /// Bytes of content, journal entries and snapshots moved so far, for the totals progress
+    /// events report at the end of an operation.
+    pub(super) moved: u64,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -559,6 +598,10 @@ pub(super) fn seq_of(key: &str) -> Option<u64> {
 impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Open a replica: load local state, check the bucket layout, probe store capabilities.
     pub fn open(mut s3: S3Client<T>, opts: ReplicaOptions, mut store: S) -> Result<Self> {
+        opts.call.cancel.check()?;
+        opts.call.report("open", "", Phase::Request, 0, None);
+        let client_cancel = s3.call_options().cancel.clone();
+        s3.set_cancel(client_cancel.or(&opts.call.cancel));
         validate_prefix(&opts.prefix)?;
         if opts.mirror && opts.encryption.is_some() {
             return Err(Error::invalid(
@@ -603,6 +646,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             client_written: None,
             tracker: None,
             settled_heads: BTreeMap::new(),
+            client_cancel,
+            moved: 0,
         };
         let found = r.check_format()?;
         r.bind_namespace(found)?;
@@ -636,6 +681,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             sha_hex(seed.as_bytes())[..16].to_string()
         });
         r.save()?;
+        r.say("open", "", Phase::Request, 0, Some(0));
         Ok(r)
     }
 
@@ -717,7 +763,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Read and open `key`; `None` if it does not exist.
     pub(super) fn get_body(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.s3.get_object(GetObject::new(key)) {
-            Ok(o) => self.open_body(key, o.body).map(Some),
+            Ok(o) => {
+                self.moved += o.body.len() as u64;
+                self.open_body(key, o.body).map(Some)
+            }
             Err(Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -732,7 +781,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     ) -> Result<()> {
         let mut put = PutObject::new(key, self.seal_body(key, plaintext)?);
         put.content_type = Some(content_type.into());
-        self.s3.put_object(put).map(|_| ())
+        self.s3.put_object(put)?;
+        self.moved += plaintext.len() as u64;
+        Ok(())
     }
 
     pub(super) fn log_engine(&self, op: &str, path: &str) {
@@ -1096,68 +1147,148 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             put.if_none_match = Some("*".into());
         }
         match self.s3.put_object(put) {
-            Ok(_) | Err(Error::Precondition) => Ok(()),
+            Ok(_) | Err(Error::Precondition) => {
+                self.moved += data.len() as u64;
+                Ok(())
+            }
             Err(e) => Err(e),
         }
     }
 
     /// Store content (inline or as blobs) on `r`.
     pub(super) fn attach_content(&mut self, r: &mut Revision, data: &[u8]) -> Result<()> {
-        r.size = data.len() as u64;
-        r.content_hash = Some(self.content_id(data));
-        if data.len() <= self.opts.inline_max {
-            r.inline = Some(data.to_vec());
+        let path = r.path.clone();
+        self.attach_stream("put", &path, r, &mut &data[..], data.len() as u64)
+    }
+
+    /// Store the next `len` bytes of `reader` (inline or as blobs) on `r`, reading a chunk at a
+    /// time so memory stays bounded by the chunk size, and reporting each chunk as `op` on `path`.
+    fn attach_stream(
+        &mut self,
+        op: &'static str,
+        path: &LogicalPath,
+        r: &mut Revision,
+        reader: &mut dyn Read,
+        len: u64,
+    ) -> Result<()> {
+        let name = path.as_str();
+        r.size = len;
+        self.say(op, name, Phase::Upload, 0, Some(len));
+        let mut whole = self.content_hasher();
+        if len <= self.opts.inline_max as u64 {
+            let mut data = Vec::new();
+            Read::take(&mut *reader, len)
+                .read_to_end(&mut data)
+                .map_err(|e| Error::Io(format!("reading content: {e}")))?;
+            if data.len() as u64 != len {
+                return Err(Error::invalid(
+                    "reader",
+                    "ended before the length it was given",
+                ));
+            }
+            whole.update(&data);
+            r.content_hash = Some(whole.finish());
+            r.inline = Some(data);
+            self.say(op, name, Phase::Upload, len, Some(len));
             return Ok(());
         }
-        for range in super::chunker::chunks(data, self.opts.chunk_params)? {
-            let chunk = &data[range];
+        let mut chunks = Vec::new();
+        let mut done = 0u64;
+        super::chunker::for_each_chunk(reader, len, self.opts.chunk_params, |chunk| {
+            self.cancel_check()?;
+            whole.update(chunk);
             let hash = self.content_id(chunk);
             self.upload_blob(&hash, chunk)?;
-            r.chunks.push(hash);
-        }
+            chunks.push(hash);
+            done += chunk.len() as u64;
+            self.say(op, name, Phase::Upload, done, Some(len));
+            Ok(())
+        })?;
+        r.chunks = chunks;
+        r.content_hash = Some(whole.finish());
         Ok(())
     }
 
-    pub(super) fn content_of(&mut self, r: &Revision) -> Result<Vec<u8>> {
-        let data = match &r.inline {
-            Some(d) => d.clone(),
-            None => {
-                let mut out = Vec::with_capacity(usize::try_from(r.size).unwrap_or(0));
-                for hash in r.chunks.clone() {
-                    if !is_hash(&hash) {
-                        return Err(Error::Integrity(format!("bad chunk id `{hash}`")));
-                    }
-                    let key = self.blob_key(&hash);
-                    let body = match self.s3.get_object(GetObject::new(key.as_str())) {
-                        Ok(o) => self.open_body(&key, o.body).map_err(|_| {
-                            Error::Integrity(format!("chunk {hash} cannot be decrypted"))
-                        })?,
-                        Err(Error::NotFound(_)) => {
-                            return Err(Error::Integrity(format!("chunk {hash} is missing")));
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    if self.content_id(&body) != hash {
-                        return Err(Error::Integrity(format!(
-                            "chunk {hash} does not match its hash"
-                        )));
-                    }
-                    out.extend_from_slice(&body);
-                }
-                out
-            }
+    /// The content of `r`, read as `op`.
+    pub(super) fn content_of_as(&mut self, op: &'static str, r: &Revision) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(usize::try_from(r.size.min(MAX_PREALLOC)).unwrap_or(0));
+        self.content_to(op, r, &mut out)?;
+        Ok(out)
+    }
+
+    /// Write the content of `r` to `out` one chunk at a time, each chunk checked against its
+    /// hash before it is written, and report each chunk as `op`. Returns the bytes written.
+    ///
+    /// The content as a whole is checked at the end (its length and hash), after the chunks were
+    /// written: a failure then means `out` holds content that must be discarded.
+    pub(super) fn content_to(
+        &mut self,
+        op: &'static str,
+        r: &Revision,
+        out: &mut dyn Write,
+    ) -> Result<u64> {
+        self.cancel_check()?;
+        let path = r.path.to_string();
+        let total = r.size;
+        self.say(op, &path, Phase::Download, 0, Some(total));
+        let mut whole = self.content_hasher();
+        let mut done = 0u64;
+        let write = |out: &mut dyn Write, data: &[u8]| {
+            out.write_all(data)
+                .map_err(|e| Error::Io(format!("writing content: {e}")))
         };
-        if data.len() as u64 != r.size
+        if let Some(data) = &r.inline {
+            whole.update(data);
+            done = data.len() as u64;
+            self.check_content(r, done, whole)?;
+            write(out, data)?;
+            self.moved += done;
+            self.say(op, &path, Phase::Download, done, Some(total));
+            return Ok(done);
+        }
+        for hash in &r.chunks {
+            self.cancel_check()?;
+            if !is_hash(hash) {
+                return Err(Error::Integrity(format!("bad chunk id `{hash}`")));
+            }
+            let key = self.blob_key(hash);
+            let body = match self.s3.get_object(GetObject::new(key.as_str())) {
+                Ok(o) => self
+                    .open_body(&key, o.body)
+                    .map_err(|_| Error::Integrity(format!("chunk {hash} cannot be decrypted")))?,
+                Err(Error::NotFound(_)) => {
+                    return Err(Error::Integrity(format!("chunk {hash} is missing")));
+                }
+                Err(e) => return Err(e),
+            };
+            if self.content_id(&body) != *hash {
+                return Err(Error::Integrity(format!(
+                    "chunk {hash} does not match its hash"
+                )));
+            }
+            whole.update(&body);
+            write(out, &body)?;
+            done += body.len() as u64;
+            self.moved += body.len() as u64;
+            self.say(op, &path, Phase::Download, done, Some(total));
+        }
+        self.check_content(r, done, whole)?;
+        Ok(done)
+    }
+
+    /// Whether `len` bytes hashing to `whole` are what `r` records.
+    fn check_content(&self, r: &Revision, len: u64, whole: super::ContentHasher) -> Result<()> {
+        if len != r.size
             || r.content_hash
-                .as_deref()
-                .is_some_and(|h| h != self.content_id(&data))
+                .as_ref()
+                .is_some_and(|h| *h != whole.finish())
         {
             return Err(Error::Integrity(format!(
                 "content of {} does not match its record",
                 r.path
             )));
         }
-        Ok(data)
+        Ok(())
     }
 
     pub(super) fn live(&self, path: &LogicalPath) -> Option<&Revision> {
@@ -1166,11 +1297,38 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             .filter(|r| r.kind != Kind::Tombstone)
     }
 
-    /// Write a file.
+    /// Write a file. See [`Replica::put_reader`] to write one without holding it in memory.
     pub fn put(&mut self, path: &str, data: &[u8], opts: PutOptions) -> Result<RevId> {
+        self.put_stream("put", path, &mut &data[..], data.len() as u64, opts)
+    }
+
+    /// Write a file from the next `len` bytes of `reader`, holding no more than one chunk
+    /// ([`ChunkParams::max`]) of it in memory at a time. Each chunk is reported as it is
+    /// uploaded. Fails with [`Error::InvalidInput`] if the reader ends early; bytes beyond `len`
+    /// are left unread. Cancelling leaves nothing staged: the chunks already uploaded are found
+    /// in place when the write is repeated.
+    pub fn put_reader(
+        &mut self,
+        path: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        opts: PutOptions,
+    ) -> Result<RevId> {
+        self.put_stream("put_reader", path, reader, len, opts)
+    }
+
+    fn put_stream(
+        &mut self,
+        op: &'static str,
+        path: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        opts: PutOptions,
+    ) -> Result<RevId> {
+        self.cancel_check()?;
         let path = LogicalPath::new(path)?;
         let mut r = self.blank(&path, Kind::File, &opts);
-        self.attach_content(&mut r, data)?;
+        self.attach_stream(op, &path, &mut r, reader, len)?;
         let id = r.rev.clone();
         self.stage(vec![r])?;
         self.log_engine("put", path.as_str());
@@ -1179,6 +1337,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Record a directory.
     pub fn put_dir(&mut self, path: &str, opts: PutOptions) -> Result<RevId> {
+        self.operation("put_dir", path, Phase::Stage, |r| {
+            r.put_dir_inner(path, opts)
+        })
+    }
+
+    fn put_dir_inner(&mut self, path: &str, opts: PutOptions) -> Result<RevId> {
         let path = LogicalPath::new(path)?;
         let r = self.blank(&path, Kind::Dir, &opts);
         let id = r.rev.clone();
@@ -1189,6 +1353,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Record a symbolic link.
     pub fn put_symlink(&mut self, path: &str, target: &str, opts: PutOptions) -> Result<RevId> {
+        self.operation("put_symlink", path, Phase::Stage, |r| {
+            r.put_symlink_inner(path, target, opts)
+        })
+    }
+
+    fn put_symlink_inner(&mut self, path: &str, target: &str, opts: PutOptions) -> Result<RevId> {
         let path = LogicalPath::new(path)?;
         if target.is_empty() || target.contains('\0') || target.len() > 4096 {
             return Err(Error::invalid(
@@ -1204,8 +1374,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(id)
     }
 
-    /// A file's content.
-    pub fn get(&mut self, path: &str) -> Result<Vec<u8>> {
+    /// The live file at `path`.
+    fn live_file(&self, path: &str) -> Result<Revision> {
         let path = LogicalPath::new(path)?;
         let r = self
             .live(&path)
@@ -1214,17 +1384,45 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         if r.kind != Kind::File {
             return Err(Error::invalid("path", format!("`{path}` is not a file")));
         }
-        self.content_of(&r)
+        Ok(r)
+    }
+
+    fn revision(&self, rev: &RevId) -> Result<Revision> {
+        self.state
+            .get(rev)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(rev.to_string()))
+    }
+
+    /// A file's content. See [`Replica::get_to`] to read one without holding it in memory.
+    pub fn get(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.cancel_check()?;
+        let r = self.live_file(path)?;
+        self.content_of_as("get", &r)
+    }
+
+    /// Write a file's content to `out` one chunk at a time, each chunk checked against its hash
+    /// before it is written, so memory is bounded by the chunk size. Returns the bytes written.
+    /// Each chunk is reported as it arrives. The whole is checked at the end; if that check
+    /// fails (an `Err`), what `out` received must be discarded.
+    pub fn get_to(&mut self, path: &str, out: &mut dyn Write) -> Result<u64> {
+        self.cancel_check()?;
+        let r = self.live_file(path)?;
+        self.content_to("get_to", &r, out)
     }
 
     /// The content of any revision.
     pub fn get_revision(&mut self, rev: &RevId) -> Result<Vec<u8>> {
-        let r = self
-            .state
-            .get(rev)
-            .cloned()
-            .ok_or_else(|| Error::NotFound(rev.to_string()))?;
-        self.content_of(&r)
+        self.cancel_check()?;
+        let r = self.revision(rev)?;
+        self.content_of_as("get_revision", &r)
+    }
+
+    /// Write the content of any revision to `out`, as [`Replica::get_to`] does.
+    pub fn get_revision_to(&mut self, rev: &RevId, out: &mut dyn Write) -> Result<u64> {
+        self.cancel_check()?;
+        let r = self.revision(rev)?;
+        self.content_to("get_revision_to", &r, out)
     }
 
     fn entry(&self, r: &Revision, conflicted: &BTreeSet<LogicalPath>) -> Entry {
@@ -1282,6 +1480,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Delete a path (and, for a directory, everything under it).
     pub fn delete(&mut self, path: &str) -> Result<()> {
+        self.operation("delete", path, Phase::Stage, |r| r.delete_inner(path))
+    }
+
+    fn delete_inner(&mut self, path: &str) -> Result<()> {
         let path = LogicalPath::new(path)?;
         let doomed = self.live_under(&path);
         if doomed.is_empty() {
@@ -1298,6 +1500,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Rename a path (and everything under it), reusing the stored content.
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        self.operation("rename", from, Phase::Stage, |r| r.rename_inner(from, to))
+    }
+
+    fn rename_inner(&mut self, from: &str, to: &str) -> Result<()> {
         let from = LogicalPath::new(from)?;
         let to = LogicalPath::new(to)?;
         if to == from || to.is_inside(&from) {
@@ -1330,6 +1536,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Write `rev`'s content back at `path` as a new revision.
     pub fn restore(&mut self, path: &str, rev: &RevId) -> Result<RevId> {
+        self.operation("restore", path, Phase::Stage, |r| {
+            r.restore_inner(path, rev)
+        })
+    }
+
+    fn restore_inner(&mut self, path: &str, rev: &RevId) -> Result<RevId> {
         let path = LogicalPath::new(path)?;
         let old = self
             .state
@@ -1396,6 +1608,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Settle the conflict at `path`.
     pub fn resolve(&mut self, path: &str, choice: Choice) -> Result<()> {
+        self.operation("resolve", path, Phase::Stage, |r| {
+            r.resolve_inner(path, choice)
+        })
+    }
+
+    fn resolve_inner(&mut self, path: &str, choice: Choice) -> Result<()> {
         let path = LogicalPath::new(path)?;
         let conflict = self
             .state
@@ -1423,7 +1641,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
             Choice::Write(data) => {
                 let mut r = self.blank(&path, Kind::File, &PutOptions::default());
-                self.attach_content(&mut r, &data)?;
+                let len = data.len() as u64;
+                self.attach_stream("resolve", &path, &mut r, &mut &data[..], len)?;
                 self.stage(vec![r])
             }
             Choice::KeepBoth => match conflict::plan(
@@ -1464,12 +1683,18 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     fn fetch_journal(&mut self, key: &str) -> Result<Journal> {
+        self.say("pull", key, Phase::PullJournal, 0, None);
         match self.s3.get_object(GetObject::new(key)) {
-            Ok(o) => Ok(self
-                .open_body(key, o.body)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map_or(Journal::Damaged, Journal::Body)),
+            Ok(o) => {
+                let n = o.body.len() as u64;
+                self.moved += n;
+                self.say("pull", key, Phase::PullJournal, n, Some(n));
+                Ok(self
+                    .open_body(key, o.body)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map_or(Journal::Damaged, Journal::Body))
+            }
             Err(Error::NotFound(_)) => Ok(Journal::Missing),
             Err(e) => Err(e),
         }
@@ -1516,7 +1741,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 report.gaps.push((c.clone(), cursor.saturating_add(1)));
                 break;
             }
-            let body = match self.fetch_journal(&key)? {
+            let fetched = match self.fetch_journal(&key) {
+                Ok(j) => j,
+                Err(e) => {
+                    // What was folded so far stays folded: keep the cursor with it, so a
+                    // cancelled or failed pull carries on from here instead of reading it again.
+                    self.local.cursors.insert(c.clone(), cursor);
+                    return Err(e);
+                }
+            };
+            let body = match fetched {
                 Journal::Body(b) => b,
                 Journal::Missing => {
                     report.gaps.push((c.clone(), seq));
@@ -1724,7 +1958,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         if rev.kind != Kind::File {
             return Err(Error::invalid("content", "that revision is not a file"));
         }
-        self.content_of(&rev)
+        self.content_of_as("settle", &rev)
     }
 
     /// Stage the writes of one decision on the conflict at `path` (whose heads are `heads`) in
@@ -1877,13 +2111,23 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Read every client's new journal entries, then settle conflicts per the policy (settling
     /// writes are staged for the next push).
     pub fn pull(&mut self) -> Result<SyncReport> {
+        self.operation("pull", "", Phase::PullJournal, Self::pull_inner)
+    }
+
+    pub(super) fn pull_inner(&mut self) -> Result<SyncReport> {
         let mut report = SyncReport::default();
         let owned = self.begin_batch();
         let pulled = self.pull_all(&mut report);
         // Whatever was folded before a failure is in memory and will be saved by the next save,
         // so its changes go to the feed now.
         report.changes = self.end_batch(owned, Origin::Remote);
-        pulled?;
+        if let Err(e) = pulled {
+            if e.is_cancelled() {
+                // Stopped on request: keep what was read, so the next pull starts after it.
+                let _ = self.save();
+            }
+            return Err(e);
+        }
         self.save()?;
         Ok(report)
     }
@@ -1996,6 +2240,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             return Ok(());
         };
         let key = self.journal_key(&self.client.clone(), ob.seq);
+        let size = ob.body.len() as u64;
+        self.say("push", &key, Phase::PushCommit, 0, Some(size));
         let exists_with = |r: &mut Self| -> Result<Option<String>> { r.read_journal(&key) };
         let mut written = false;
         if !self.conditional()
@@ -2026,10 +2272,13 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 Err(e) => return Err(e),
             }
         }
+        self.moved += size;
         self.local.outbox = None;
         self.local.next_seq = ob.seq.saturating_add(1);
         self.local.cursors.insert(self.client.clone(), ob.seq);
-        self.save()
+        let saved = self.save();
+        self.say("push", &key, Phase::PushCommit, size, Some(size));
+        saved
     }
 
     /// Write every staged change as journal commits, without pulling first. Returns how many
@@ -2048,7 +2297,11 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Pull, then write staged changes as journal commits.
     pub fn push(&mut self) -> Result<SyncReport> {
-        let mut report = self.pull()?;
+        self.operation("push", "", Phase::PushCommit, Self::push_inner)
+    }
+
+    pub(super) fn push_inner(&mut self) -> Result<SyncReport> {
+        let mut report = self.pull_inner()?;
         let marked = !self.staged_chunks().is_empty();
         report.pushed += self.write_pending()?;
         if marked {
@@ -2063,7 +2316,11 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Pull, settle and push (then refresh the mirror and flush the operation log).
     pub fn sync(&mut self) -> Result<SyncReport> {
-        let report = self.push();
+        self.operation("sync", "", Phase::PushCommit, Self::sync_inner)
+    }
+
+    pub(super) fn sync_inner(&mut self) -> Result<SyncReport> {
+        let report = self.push_inner();
         let finished = match report {
             Ok(r) => self.mirror().map(|()| r),
             Err(e) => Err(e),
@@ -2098,6 +2355,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 #[cfg(test)]
 #[path = "replica_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "replica_progress_test.rs"]
+mod progress_tests;
 
 impl<T: Transport, S: StateStore> Drop for Replica<T, S> {
     fn drop(&mut self) {
