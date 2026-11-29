@@ -1,0 +1,209 @@
+//! Runs the client and the sync engine against a real S3-compatible server.
+//!
+//! Skipped unless `BUCKETKEEP_S3_ENDPOINT` is set (CI starts a server in a container), with
+//! `BUCKETKEEP_S3_ACCESS_KEY`, `BUCKETKEEP_S3_SECRET_KEY` and optionally `BUCKETKEEP_S3_REGION`.
+//! Each test works in a bucket of its own.
+#![allow(
+    clippy::unwrap_used,
+    reason = "test helpers fail the test on any error"
+)]
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bucketkeep::http::{HttpRequest, Method, StdTransport, StdTransportOptions, Transport, Url};
+use bucketkeep::s3::{
+    Config, CopyObject, Credentials, GetObject, PutObject, S3Client, UploadOptions,
+};
+use bucketkeep::sync::{
+    CompactOptions, EncryptionKey, MemoryStateStore, Policy, PutOptions, Replica, ReplicaOptions,
+};
+use bucketkeep::time::{Clock, SystemClock};
+
+struct Server {
+    endpoint: String,
+    credentials: Credentials,
+    region: Option<String>,
+}
+
+fn server() -> Option<Server> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    Some(Server {
+        endpoint: var("BUCKETKEEP_S3_ENDPOINT")?,
+        credentials: Credentials::new(
+            var("BUCKETKEEP_S3_ACCESS_KEY")?,
+            var("BUCKETKEEP_S3_SECRET_KEY")?,
+        ),
+        region: var("BUCKETKEEP_S3_REGION"),
+    })
+}
+
+fn bucket_name() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "bk-it-{}-{}",
+        SystemClock.now_ms(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn client(s: &Server, client_id: &str, bucket: &str) -> S3Client<StdTransport> {
+    let mut config = Config::new(client_id, &s.endpoint, bucket, s.credentials.clone()).unwrap();
+    if let Some(r) = &s.region {
+        config = config.with_region(r.as_str());
+    }
+    S3Client::new(config, StdTransport::new(StdTransportOptions::default()))
+}
+
+fn fresh_bucket(s: &Server) -> String {
+    let name = bucket_name();
+    client(s, "setup", &name).create_bucket(&name).unwrap();
+    name
+}
+
+fn replica(
+    s: &Server,
+    id: &str,
+    bucket: &str,
+    opts: ReplicaOptions,
+) -> Replica<StdTransport, MemoryStateStore> {
+    Replica::open(client(s, id, bucket), opts, MemoryStateStore::new()).unwrap()
+}
+
+fn bytes(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+#[test]
+fn round_trips_objects_when_server_is_s3_compatible() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let mut c = client(&s, "objects", &bucket);
+    let key = "dir/a b+ç~.txt";
+    // Act
+    c.put_object(PutObject::new(key, b"hello".to_vec()))
+        .unwrap();
+    let got = c.get_object(GetObject::new(key)).unwrap();
+    let head = c.head_object(key).unwrap();
+    let listed = c.list_all("dir/", None).unwrap();
+    c.copy_object(CopyObject {
+        source_key: key.into(),
+        dest_key: "copy.txt".into(),
+        ..CopyObject::default()
+    })
+    .unwrap();
+    let copied = c.get_object(GetObject::new("copy.txt")).unwrap();
+    c.delete_object(key, None).unwrap();
+    let gone = c.head_object(key).unwrap();
+    // Assert
+    assert_eq!(got.body, b"hello");
+    assert_eq!(head.map(|h| h.content_length), Some(5));
+    assert_eq!(
+        listed.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
+        [key]
+    );
+    assert_eq!(copied.body, b"hello");
+    assert!(gone.is_none());
+}
+
+#[test]
+fn uploads_in_parts_when_body_exceeds_part_size() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let mut c = client(&s, "multipart", &bucket);
+    let body = bytes(11 * 1024 * 1024, 7);
+    let opts = UploadOptions {
+        part_size: 5 * 1024 * 1024,
+        ..UploadOptions::default()
+    };
+    // Act
+    c.upload("big.bin", &body, &opts).unwrap();
+    let got = c.get_object(GetObject::new("big.bin")).unwrap();
+    // Assert
+    assert_eq!(got.body.len(), body.len());
+    assert!(got.body == body);
+}
+
+#[test]
+fn serves_presigned_url_when_fetched_without_credentials() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let mut c = client(&s, "presign", &bucket);
+    c.put_object(PutObject::new("p.txt", b"shared".to_vec()))
+        .unwrap();
+    // Act
+    let url = c.presign(Method::Get, "p.txt", 300).unwrap();
+    let resp = StdTransport::new(StdTransportOptions::default())
+        .send(&HttpRequest::new(Method::Get, Url::parse(&url).unwrap()))
+        .unwrap();
+    // Assert
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"shared");
+}
+
+#[test]
+fn converges_two_replicas_when_server_is_s3_compatible() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let opts = ReplicaOptions {
+        policy: Policy::KeepBoth,
+        inline_max: 64,
+        ..ReplicaOptions::default()
+    };
+    let mut a = replica(&s, "a", &bucket, opts.clone());
+    let mut b = replica(&s, "b", &bucket, opts);
+    let big = bytes(300_000, 3);
+    a.put("docs/big.bin", &big, PutOptions::default()).unwrap();
+    a.put("docs/shared.txt", b"base", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Act
+    a.put("docs/shared.txt", b"from a", PutOptions::default())
+        .unwrap();
+    b.put("docs/shared.txt", b"from b", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.compact(&CompactOptions::default()).unwrap();
+    // Assert
+    assert_eq!(b.get("docs/big.bin").unwrap(), big);
+    let names = |r: &Replica<StdTransport, MemoryStateStore>| {
+        r.list("docs")
+            .into_iter()
+            .map(|e| e.path.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&a), names(&b));
+    assert_eq!(names(&a).len(), 3, "{:?}", names(&a));
+    assert!(a.conflicts().is_empty() && b.conflicts().is_empty());
+}
+
+#[test]
+fn reads_back_encrypted_data_when_another_replica_has_the_key() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let opts = ReplicaOptions {
+        encryption: Some(EncryptionKey::from_bytes([5u8; 32])),
+        ..ReplicaOptions::default()
+    };
+    let mut a = replica(&s, "a", &bucket, opts.clone());
+    // Act
+    a.put("secret/plan.txt", b"top secret", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let mut b = replica(&s, "b", &bucket, opts);
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("secret/plan.txt").unwrap(), b"top secret");
+    let keys = client(&s, "probe", &bucket).list_all("", None).unwrap();
+    assert!(keys.iter().all(|o| !o.key.contains("secret")));
+}

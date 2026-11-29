@@ -51,3 +51,9 @@ next-version:
 
 changelog:
     git cliff --unreleased
+
+# The S3-compatibility tests against a throwaway VersityGW container.
+s3-compat:
+    docker rm -f bucketkeep-s3 >/dev/null 2>&1 || true
+    docker run -d --name bucketkeep-s3 -p 127.0.0.1:7070:7070 -e ROOT_ACCESS_KEY=bkadmin -e ROOT_SECRET_KEY=bksecret123 versity/versitygw posix /tmp
+    BUCKETKEEP_S3_ENDPOINT=http://127.0.0.1:7070 BUCKETKEEP_S3_ACCESS_KEY=bkadmin BUCKETKEEP_S3_SECRET_KEY=bksecret123 cargo test -p bucketkeep --test s3_compat -- --test-threads=1; status=$?; docker rm -f bucketkeep-s3 >/dev/null; exit $status
