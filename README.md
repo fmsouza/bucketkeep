@@ -168,6 +168,7 @@ writes where the store supports them), so only one replica does maintenance at a
   blobs/<aa>/<content id>           content chunks
   snapshots/<hlc>-<client>.json     folded state + journal cursors
   leases/<name>.json                maintenance leases
+  staged/<client>.json              chunks uploaded but not yet pushed (kept by gc)
   logs/<client>/<session>/<n>.jsonl operation log (optional)
 ```
 

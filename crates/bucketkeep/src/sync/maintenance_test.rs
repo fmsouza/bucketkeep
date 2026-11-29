@@ -449,3 +449,64 @@ fn sees_quiet_client_when_its_journal_was_compacted() {
     // Assert
     assert_eq!(b.get("x.txt").unwrap(), b"quiet");
 }
+
+#[test]
+fn keeps_staged_blobs_when_gc_runs_before_the_push() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    let mut g = open_with(&net, "g", small());
+    let data = bytes(3_000, 7);
+    a.put("big.bin", &data, PutOptions::default()).unwrap();
+    net.clock.advance(13 * HOUR);
+    // Act
+    g.gc(12 * HOUR).unwrap();
+    a.sync().unwrap();
+    // Assert
+    g.sync().unwrap();
+    assert_eq!(g.get("big.bin").unwrap(), data);
+}
+
+#[test]
+fn collects_blobs_when_their_staged_put_was_pushed_and_dropped() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    a.put("big.bin", &bytes(3_000, 8), PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    a.delete("big.bin").unwrap();
+    a.sync().unwrap();
+    let all = CompactOptions {
+        retention: Retention {
+            keep_last: Some(1),
+            keep_newer_than_ms: None,
+        },
+    };
+    a.compact(&all).unwrap();
+    a.compact(&all).unwrap();
+    net.clock.advance(13 * HOUR);
+    // Act
+    let report = a.gc(12 * HOUR).unwrap();
+    // Assert
+    assert!(report.deleted > 0, "{report:?}");
+}
+
+#[test]
+fn refuses_gc_when_a_staged_marker_is_unreadable() {
+    // Arrange
+    let net = net();
+    let mut g = open_with(&net, "g", small());
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/staged/x.json",
+        b"{\"chunks\":[1]}".to_vec(),
+    );
+    // Act
+    let result = g.gc(12 * HOUR);
+    // Assert
+    assert!(
+        matches!(result, Err(crate::Error::Conflict(_))),
+        "{result:?}"
+    );
+}

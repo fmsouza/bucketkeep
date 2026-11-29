@@ -651,7 +651,46 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
+    /// Where a replica lists the chunks its unpushed revisions reference, so garbage
+    /// collection keeps them however long the push takes.
+    pub(super) fn staged_key(&self, client: &ClientId) -> String {
+        self.key(&format!("staged/{client}.json"))
+    }
+
+    /// Chunks referenced by revisions that are staged or waiting in the outbox.
+    fn staged_chunks(&self) -> BTreeSet<String> {
+        let mut chunks: BTreeSet<String> = self
+            .local
+            .pending
+            .iter()
+            .flat_map(|r| r.chunks.iter().cloned())
+            .collect();
+        if let Some(c) = self
+            .local
+            .outbox
+            .as_ref()
+            .and_then(|ob| Commit::from_json(&ob.body).ok())
+        {
+            chunks.extend(c.revisions.into_iter().flat_map(|r| r.chunks));
+        }
+        chunks
+    }
+
     fn stage(&mut self, revisions: Vec<Revision>) -> Result<()> {
+        if revisions.iter().any(|r| !r.chunks.is_empty()) {
+            let mut chunks = self.staged_chunks();
+            chunks.extend(revisions.iter().flat_map(|r| r.chunks.iter().cloned()));
+            let doc = Value::object([
+                ("v", Value::from(1u64)),
+                ("client", Value::from(self.client.as_str())),
+                (
+                    "chunks",
+                    Value::Array(chunks.into_iter().map(Value::from).collect()),
+                ),
+            ]);
+            let key = self.staged_key(&self.client.clone());
+            self.put_body(&key, doc.to_json().as_bytes(), "application/json")?;
+        }
         for r in revisions {
             self.state.insert(r.clone());
             self.local.pending.push(r);
@@ -1264,16 +1303,19 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Pull, then write staged changes as journal commits.
     pub fn push(&mut self) -> Result<SyncReport> {
         let mut report = self.pull()?;
-        loop {
+        let marked = !self.staged_chunks().is_empty();
+        while self.local.outbox.is_some() || !self.local.pending.is_empty() {
             if self.local.outbox.is_none() {
-                if self.local.pending.is_empty() {
-                    return Ok(report);
-                }
                 self.freeze()?;
             }
             self.write_outbox()?;
             report.pushed += 1;
         }
+        if marked {
+            let key = self.staged_key(&self.client.clone());
+            self.s3.delete_object(&key, None)?;
+        }
+        Ok(report)
     }
 
     /// Pull, settle and push (then refresh the mirror and flush the operation log).

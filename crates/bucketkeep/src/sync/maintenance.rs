@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::http::Transport;
+use crate::json;
 use crate::s3::PutObject;
 use crate::{Error, Result};
 
 use super::lease::Lease;
+use super::record::is_hash;
 use super::replica::Replica;
 use super::snapshot::{Retention, Snapshot, retain};
 use super::{ClientId, Commit, Kind, LogicalPath, Revision, StateStore};
@@ -211,7 +213,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Delete blobs that nothing references and that are older than `grace_ms` (at least
     /// [`MIN_GC_GRACE_MS`]). References come from the newest snapshot, every journal entry still
-    /// in the bucket and this replica's own state. Runs under the `compact` lease and refuses to
+    /// in the bucket, every replica's
+    /// `staged/` marker (chunks uploaded but not yet pushed) and this replica's own state. Runs under the `compact` lease and refuses to
     /// run while any journal entry is missing or unreadable.
     pub fn gc(&mut self, grace_ms: u64) -> Result<GcReport> {
         if grace_ms < MIN_GC_GRACE_MS {
@@ -245,6 +248,25 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                     })?;
                 chunks_of(commit.revisions.iter(), &mut live);
             }
+        }
+        for o in self.s3.list_all(&self.key("staged/"), None)? {
+            let Some(body) = self.get_body(&o.key)? else {
+                continue;
+            };
+            let chunks = String::from_utf8(body)
+                .ok()
+                .and_then(|text| json::parse(&text).ok())
+                .and_then(|doc| {
+                    doc.get("chunks")?
+                        .as_array()?
+                        .iter()
+                        .map(|c| c.as_str().filter(|c| is_hash(c)).map(str::to_string))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .ok_or_else(|| {
+                    Error::Conflict(format!("{} is unreadable; not collecting", o.key))
+                })?;
+            live.extend(chunks);
         }
         let now = self.now_ms();
         let blobs = self.s3.list_all(&self.key("blobs/"), None)?;
