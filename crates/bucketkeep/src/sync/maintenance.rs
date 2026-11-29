@@ -11,7 +11,7 @@ use super::lease::Lease;
 use super::record::is_hash;
 use super::replica::Replica;
 use super::snapshot::{Retention, Snapshot, retain};
-use super::{ClientId, Commit, Kind, LogicalPath, Revision, StateStore};
+use super::{ClientId, Commit, Hlc, Kind, LogicalPath, Revision, StateStore};
 
 /// How long maintenance holds its lease.
 const LEASE_TTL_MS: u64 = 10 * 60 * 1000;
@@ -83,26 +83,38 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         lease.release(&mut self.s3)
     }
 
-    fn with_lease<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
-        let lease = self.acquire_lease("compact", LEASE_TTL_MS)?;
-        let out = f(self);
+    fn with_lease<R>(&mut self, f: impl FnOnce(&mut Self, &mut Lease) -> Result<R>) -> Result<R> {
+        let mut lease = self.acquire_lease("compact", LEASE_TTL_MS)?;
+        let out = f(self, &mut lease);
         let released = lease.release(&mut self.s3);
         let value = out?;
         released?;
         Ok(value)
     }
 
+    /// Snapshot keys, oldest first. A name whose clock is unreadable or too far ahead of the
+    /// server sorts as oldest, so it is never taken as the newest and is pruned first.
     fn snapshot_keys(&mut self) -> Result<Vec<String>> {
         let prefix = self.key("snapshots/");
-        let mut keys: Vec<String> = self
+        let server = self.now_ms();
+        let mut keys: Vec<(bool, String)> = self
             .s3
             .list_all(&prefix, None)?
             .into_iter()
             .map(|o| o.key)
             .filter(|k| k.ends_with(".json"))
+            .map(|k| {
+                let sane = k
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.get(..19))
+                    .and_then(|h| Hlc::decode(h).ok())
+                    .is_some_and(|h| !h.is_too_far_ahead_of(server));
+                (sane, k)
+            })
             .collect();
         keys.sort();
-        Ok(keys)
+        Ok(keys.into_iter().map(|(_, k)| k).collect())
     }
 
     fn read_snapshot(&mut self, key: &str) -> Result<Option<Snapshot>> {
@@ -130,10 +142,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// the journal entries the previous snapshot covered (each client's newest entry stays) and
     /// all but the newest two snapshots. Runs under the `compact` lease.
     pub fn compact(&mut self, opts: &CompactOptions) -> Result<CompactReport> {
-        self.with_lease(|r| r.compact_held(opts))
+        self.with_lease(|r, lease| r.compact_held(opts, lease))
     }
 
-    fn compact_held(&mut self, opts: &CompactOptions) -> Result<CompactReport> {
+    fn compact_held(&mut self, opts: &CompactOptions, lease: &mut Lease) -> Result<CompactReport> {
         let synced = self.sync()?;
         if !synced.gaps.is_empty() || self.pending() > 0 {
             return Err(Error::Conflict(
@@ -161,16 +173,18 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let snapshot_key = self.key(&format!("snapshots/{}-{}.json", hlc.encode(), self.client));
         self.put_body(&snapshot_key, snap.to_json().as_bytes(), "application/json")?;
 
+        // Deleting is only safe while the lease is still ours.
+        lease.renew(&mut self.s3, LEASE_TTL_MS)?;
         let mut journal_deleted = 0;
         if let Some(prev) = previous {
             for (c, &upto) in &prev.cursors {
                 journal_deleted += self.prune_journal(c, upto)?;
             }
         }
+        // Oldest first, as `snapshot_keys` orders them; the one just written is the newest.
         let mut all = previous_keys;
+        all.retain(|k| *k != snapshot_key);
         all.push(snapshot_key.clone());
-        all.sort();
-        all.dedup();
         let doomed: Vec<String> = all[..all.len().saturating_sub(KEEP_SNAPSHOTS)].to_vec();
         let snapshots_deleted = self.delete_keys(&doomed)?;
         Ok(CompactReport {
@@ -220,10 +234,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         if grace_ms < MIN_GC_GRACE_MS {
             return Err(Error::invalid("gc grace", "must be at least 12 hours"));
         }
-        self.with_lease(|r| r.gc_held(grace_ms))
+        self.with_lease(|r, lease| r.gc_held(grace_ms, lease))
     }
 
-    fn gc_held(&mut self, grace_ms: u64) -> Result<GcReport> {
+    fn gc_held(&mut self, grace_ms: u64, lease: &mut Lease) -> Result<GcReport> {
         let pulled = self.pull()?;
         if !pulled.gaps.is_empty() {
             return Err(Error::Conflict(
@@ -284,6 +298,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 doomed.push(o.key);
             }
         }
+        lease.renew(&mut self.s3, LEASE_TTL_MS)?;
         let deleted = self.delete_keys(&doomed)?;
         Ok(GcReport {
             scanned,

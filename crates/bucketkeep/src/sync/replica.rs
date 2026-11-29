@@ -1184,7 +1184,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Merge a snapshot's revisions and cursors into the local state.
     pub(super) fn adopt_snapshot(&mut self, s: &Snapshot) {
         let now = self.now_ms();
-        self.local.hlc = self.local.hlc.observe(s.hlc, now);
+        let server = self.s3.server_time_ms().unwrap_or(now);
+        if !s.hlc.is_too_far_ahead_of(server) {
+            self.local.hlc = self.local.hlc.observe(s.hlc, now);
+        }
         for r in &s.revisions {
             if r.client == self.client
                 && let Ok((_, _, n)) = r.rev.parts()

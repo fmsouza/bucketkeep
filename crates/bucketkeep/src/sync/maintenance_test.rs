@@ -539,3 +539,164 @@ fn reports_gap_when_a_snapshot_cursor_is_hostile() {
     // Assert
     assert_eq!(report.gaps.len(), 1, "{report:?}");
 }
+
+const DAY: u64 = 24 * HOUR;
+
+fn forged_gap(net: &Net, snapshot_hlc: crate::sync::Hlc) {
+    let now = crate::sync::Hlc {
+        physical_ms: T0,
+        logical: 0,
+    }
+    .encode();
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/journal/x/0000000000000002.json",
+        format!(r#"{{"v":1,"client":"x","seq":2,"hlc":"{now}","revisions":[]}}"#).into_bytes(),
+    );
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/snapshots/zzzz.json",
+        format!(
+            r#"{{"v":1,"client":"x","hlc":"{}","cursors":{{"x":1}},"revisions":[]}}"#,
+            snapshot_hlc.encode()
+        )
+        .into_bytes(),
+    );
+}
+
+#[test]
+fn keeps_own_clock_when_adopted_snapshot_is_two_days_ahead() {
+    // Arrange
+    let net = net();
+    forged_gap(
+        &net,
+        crate::sync::Hlc {
+            physical_ms: T0 + 2 * DAY,
+            logical: 0,
+        },
+    );
+    let mut victim = open_with(&net, "victim", small());
+    victim.pull().unwrap();
+    // Act
+    let rev = victim.put("p", b"x", PutOptions::default()).unwrap();
+    // Assert
+    let (hlc, _, _) = rev.parts().unwrap();
+    assert!(hlc.physical_ms < T0 + DAY, "{hlc:?}");
+}
+
+#[test]
+fn bootstraps_from_latest_snapshot_when_an_older_one_has_a_future_name() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    let all = CompactOptions {
+        retention: Retention {
+            keep_last: Some(1),
+            keep_newer_than_ms: None,
+        },
+    };
+    a.put("first", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let first = a.compact(&all).unwrap();
+    let body = net.server.object("bkt", &first.snapshot_key).unwrap();
+    let future = crate::sync::Hlc {
+        physical_ms: T0 + 30 * DAY,
+        logical: 0,
+    };
+    let forged_key = format!(".bucketkeep/snapshots/{}-zz.json", future.encode());
+    net.server.insert("bkt", &forged_key, body);
+    // Act
+    for name in ["second", "third"] {
+        net.clock.advance(HOUR);
+        a.put(name, b"2", PutOptions::default()).unwrap();
+        a.sync().unwrap();
+        a.compact(&all).unwrap();
+    }
+    // Assert
+    let mut c = open_with(&net, "c", small());
+    c.sync().unwrap();
+    let live: Vec<String> = c.list("").into_iter().map(|e| e.path.to_string()).collect();
+    assert_eq!(live, ["first", "second", "third"]);
+    assert!(net.server.object("bkt", &forged_key).is_none());
+}
+
+#[test]
+fn takes_lease_when_ttl_is_the_largest_value() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    // Act
+    let lease = a.acquire_lease("x", u64::MAX);
+    // Assert
+    assert!(lease.is_ok(), "{lease:?}");
+}
+
+/// Steals the `compact` lease right after the first snapshot write, as another replica would
+/// once a slow compaction's lease expired.
+#[derive(Debug)]
+struct Thief {
+    server: MemoryS3,
+    done: bool,
+}
+
+impl crate::http::Transport for Thief {
+    fn send(&mut self, req: &crate::http::HttpRequest) -> crate::Result<crate::http::HttpResponse> {
+        let resp = self.server.clone().send(req);
+        if !self.done && req.method == Method::Put && req.url.path.contains("/snapshots/") {
+            self.done = true;
+            self.server.insert(
+                "bkt",
+                ".bucketkeep/leases/compact.json",
+                br#"{"holder":"other","lease_token":"other-1","expires_ms":99999999999999}"#
+                    .to_vec(),
+            );
+        }
+        resp
+    }
+}
+
+#[test]
+fn stops_compaction_before_deleting_when_the_lease_was_lost() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    let all = CompactOptions {
+        retention: Retention {
+            keep_last: Some(1),
+            keep_newer_than_ms: None,
+        },
+    };
+    for name in ["one", "two"] {
+        a.put(name, b"1", PutOptions::default()).unwrap();
+        a.sync().unwrap();
+        a.compact(&all).unwrap();
+    }
+    a.put("three", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let journal_before = keys_under(&net, ".bucketkeep/journal/").len();
+    let config = Config::new(
+        "t",
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "super-secret-key"),
+    )
+    .unwrap();
+    let thief = Thief {
+        server: net.server.clone(),
+        done: false,
+    };
+    let mut t = Replica::open(
+        S3Client::with_clock(config, thief, net.clock.clone()),
+        small(),
+        MemoryStateStore::new(),
+    )
+    .unwrap();
+    // Act
+    let out = t.compact(&all);
+    // Assert
+    assert!(matches!(out, Err(crate::Error::Conflict(_))), "{out:?}");
+    assert_eq!(
+        keys_under(&net, ".bucketkeep/journal/").len(),
+        journal_before
+    );
+}

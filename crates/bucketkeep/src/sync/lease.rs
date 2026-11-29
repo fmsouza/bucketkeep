@@ -80,7 +80,7 @@ impl Lease {
         let t = now(s3);
         let token = format!("{holder}-{t}");
         let current = read(s3, key)?;
-        let mut put = PutObject::new(key, doc(holder, &token, t + ttl_ms));
+        let mut put = PutObject::new(key, doc(holder, &token, t.saturating_add(ttl_ms)));
         put.content_type = Some("application/json".into());
         match &current {
             None => {
@@ -123,7 +123,7 @@ impl Lease {
             key: key.to_string(),
             holder: holder.to_string(),
             lease_token: token,
-            expires_ms: t + ttl_ms,
+            expires_ms: t.saturating_add(ttl_ms),
             etag: Some(written.etag),
             conditional,
         })
@@ -141,7 +141,7 @@ impl Lease {
         let t = now(s3);
         let mut put = PutObject::new(
             self.key.as_str(),
-            doc(&self.holder, &self.lease_token, t + ttl_ms),
+            doc(&self.holder, &self.lease_token, t.saturating_add(ttl_ms)),
         );
         put.content_type = Some("application/json".into());
         if self.conditional {
@@ -150,7 +150,7 @@ impl Lease {
         match s3.put_object(put) {
             Ok(w) => {
                 self.etag = Some(w.etag);
-                self.expires_ms = t + ttl_ms;
+                self.expires_ms = t.saturating_add(ttl_ms);
                 Ok(())
             }
             Err(Error::Precondition) => Err(Error::Conflict(format!(
