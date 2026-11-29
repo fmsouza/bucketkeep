@@ -447,3 +447,34 @@ fn settles_identical_files_when_seeding_an_encrypted_tree() {
     assert!(second.is_noop(), "{second:?}");
     assert_eq!(files(&two), [("f.txt".to_string(), b"same".to_vec())]);
 }
+
+#[test]
+fn rejects_name_when_windows_reserves_it() {
+    // Arrange
+    let reserved = [
+        "CON",
+        "nul",
+        "Nul.txt",
+        "com1",
+        "LPT9.tar.gz",
+        "aux ",
+        "a<b",
+        "tab\there",
+        "x.",
+    ];
+    let fine = [
+        "console",
+        "nullable.txt",
+        "com10",
+        "lpt",
+        "readme.md",
+        "a b",
+    ];
+    // Act / Assert
+    for name in reserved {
+        assert!(!windows_safe_segment(name), "{name:?}");
+    }
+    for name in fine {
+        assert!(windows_safe_segment(name), "{name:?}");
+    }
+}

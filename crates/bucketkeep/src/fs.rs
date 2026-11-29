@@ -183,12 +183,33 @@ pub fn scan(root: &Path, base: &BaseIndex, hasher: &ContentHasher) -> Result<Sca
     Ok(out)
 }
 
-#[cfg(windows)]
-fn portable_segment(seg: &str) -> bool {
-    !seg.chars()
-        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+/// Whether Windows can hold a file or directory named `seg`: no reserved characters, no
+/// control characters, no trailing dot or space, and not a device name (`CON`, `NUL`, `COM1`,
+/// …), with or without an extension.
+#[cfg(any(windows, test))]
+fn windows_safe_segment(seg: &str) -> bool {
+    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
+    let stem = seg
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let stem = stem.to_ascii_lowercase();
+    let device = DEVICES.contains(&stem.as_str())
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    !device
+        && !seg
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
         && !seg.ends_with('.')
         && !seg.ends_with(' ')
+}
+
+#[cfg(windows)]
+fn portable_segment(seg: &str) -> bool {
+    windows_safe_segment(seg)
 }
 
 #[cfg(not(windows))]
