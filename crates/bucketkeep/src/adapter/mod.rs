@@ -13,6 +13,8 @@
 mod backend;
 #[cfg(not(target_arch = "wasm32"))]
 mod dir;
+#[cfg(not(target_arch = "wasm32"))]
+mod escape;
 mod server;
 
 pub use backend::{

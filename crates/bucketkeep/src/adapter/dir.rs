@@ -2,7 +2,23 @@
 //!
 //! The layout is the one a bucket has: `<root>/<bucket>/<key>`, with `/` in a key becoming a
 //! subfolder. Copy `<root>/<bucket>` to a real bucket with `rclone` or `mc mirror` and every
-//! object keeps its key and its bytes.
+//! object keeps its key and its bytes. The one exception is a key a host filesystem cannot
+//! store as a file name; see [Escaped names](#escaped-names).
+//!
+//! # Escaped names
+//!
+//! Windows forbids `<>:"|?*` and control characters in file names, strips a trailing dot or
+//! space, and reserves device names such as `CON` and `NUL.txt`. S3 keys may have all of them,
+//! and a folder written on one system must work on another, so on **every** platform each such
+//! path segment is stored under a reversible `%XX` name (`d<e>` is the file `d%3Ce%3E`, `con`
+//! is `%63on`, `a.` is `a%2E`; the rules live in `escape.rs`). A literal `%` is escaped (as
+//! `%25`) only where it would otherwise read as one of these escapes, so no key and no escaped
+//! key share a file name and ordinary keys, including URL-encoded ones such as `a%20b`, keep
+//! their names. Listings decode the names and order the decoded keys, so continuation tokens
+//! and prefixes behave as on S3. A file whose name is not the escaped form of any key (made by
+//! another tool) is not an object and is not listed. Uploading such a folder to a real bucket
+//! with `rclone` stores the escaped names as keys; escaped names are the exception to the
+//! byte-for-byte layout.
 //!
 //! This is the one module besides `fs` and `sync::state` that touches `std::fs`: it *is* the
 //! filesystem layer of the adapter.
@@ -26,7 +42,7 @@
 //! metadata and tags have nowhere to live in a plain folder and are not kept; neither are
 //! versions, bucket configuration or tagging calls (they answer `501`). Keys that would
 //! escape the bucket folder (`..`, absolute paths, backslashes, NUL), name a temporary file or
-//! cannot be a file name are refused with `400 InvalidArgument`; a key that is also a folder of
+//! need more than 255 bytes of file name once escaped are refused with `400 InvalidArgument`; a key that is also a folder of
 //! other keys (`a` next to `a/b`) is refused with `409`. The folder should be case-sensitive:
 //! `A` and `a` are two keys here and one file on a case-insensitive filesystem. Symbolic links
 //! are never followed or listed.
@@ -43,6 +59,7 @@ use super::backend::{
     BackendError, BackendResult, BucketEntry, Deleted, Found, ListedObject, ObjectAttrs,
     ObjectBackend, ObjectInfo, PartEntry, PutRequest, Stored, StoredObject, UploadEntry,
 };
+use super::escape::{escape_segment, unescape_segment};
 use crate::crypto::Md5Hasher;
 use crate::encoding::hex;
 use crate::fs::TEMP_PREFIX;
@@ -229,7 +246,8 @@ impl DirBackend {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(io_fail("list folder", &e)),
         };
-        let mut entries: Vec<(String, bool)> = Vec::new();
+        // (key segment, file name, is a folder)
+        let mut entries: Vec<(String, String, bool)> = Vec::new();
         for item in read {
             let item = item.map_err(|e| io_fail("list folder", &e))?;
             let Ok(name) = item.file_name().into_string() else {
@@ -239,29 +257,36 @@ impl DirBackend {
                 continue;
             }
             let Ok(kind) = item.file_type() else { continue };
+            // A name this backend would not have written (it is not the escaped form of any
+            // key) is not an object: it could never be read back under the key it spells.
+            let segment = unescape_segment(&name);
+            if escape_segment(&segment) != name {
+                continue;
+            }
             if kind.is_dir() {
-                entries.push((format!("{name}/"), true));
+                entries.push((format!("{segment}/"), name, true));
             } else if kind.is_file() {
-                entries.push((name, false));
+                entries.push((segment, name, false));
             }
         }
-        // A file sorts by its name, a folder by `name/`, which every key inside starts with:
-        // walking in this order yields keys in byte order.
+        // A file sorts by its key segment, a folder by `segment/`, which every key inside
+        // starts with: walking in this order yields keys in byte order, whatever the file
+        // names are.
         entries.sort();
-        for (name, is_dir) in entries {
+        for (segment, file_name, is_dir) in entries {
             if out.len() >= q.limit {
                 return Ok(());
             }
-            let key = format!("{rel}{name}");
+            let key = format!("{rel}{segment}");
             if is_dir {
                 let reachable = key.starts_with(q.prefix) || q.prefix.starts_with(&key);
                 let past = key.as_str() < q.after && !q.after.starts_with(&key);
                 if reachable && !past {
-                    Self::walk(&dir.join(name.trim_end_matches('/')), &key, q, out)?;
+                    Self::walk(&dir.join(&file_name), &key, q, out)?;
                 }
             } else if key.starts_with(q.prefix) && key.as_str() > q.after {
                 // Gone since the folder was read, or not a regular file any more: skip.
-                if let Some(info) = describe(&dir.join(&name))? {
+                if let Some(info) = describe(&dir.join(&file_name))? {
                     out.push(ListedObject {
                         key,
                         size: info.size,
@@ -391,29 +416,15 @@ fn valid_upload_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Characters no Windows file name can hold, and the device names it reserves.
+/// Bucket names become folder names as they are (they are not escaped), so on Windows they
+/// must already be storable there.
 #[cfg(windows)]
-fn segment_ok_here(seg: &str) -> bool {
-    const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
-    let stem = seg
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_lowercase();
-    let numbered = (stem.starts_with("com") || stem.starts_with("lpt"))
-        && stem.len() == 4
-        && stem.as_bytes()[3].is_ascii_digit();
-    !(DEVICES.contains(&stem.as_str()) || numbered)
-        && !seg
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-        && !seg.ends_with('.')
-        && !seg.ends_with(' ')
+fn bucket_folder_ok(name: &str) -> bool {
+    crate::fs::windows_safe_segment(name)
 }
 
 #[cfg(not(windows))]
-fn segment_ok_here(_seg: &str) -> bool {
+fn bucket_folder_ok(_name: &str) -> bool {
     true
 }
 
@@ -422,7 +433,7 @@ fn check_bucket_name(name: &str) -> BackendResult<()> {
         || name.len() > MAX_SEGMENT_BYTES
         || name.starts_with('.')
         || name.contains(['/', '\\', '\0'])
-        || !segment_ok_here(name);
+        || !bucket_folder_ok(name);
     if bad {
         return Err(BackendError::new(
             400,
@@ -433,8 +444,9 @@ fn check_bucket_name(name: &str) -> BackendResult<()> {
     Ok(())
 }
 
-/// The folders and file name `key` maps to, or the error that refuses it.
-fn check_key(key: &str) -> BackendResult<Vec<&str>> {
+/// The folders and file name `key` maps to (each segment [escaped](escape_segment) where the
+/// host filesystem could not hold it), or the error that refuses it.
+fn check_key(key: &str) -> BackendResult<Vec<String>> {
     let refuse = |why: &str| Err(BackendError::invalid_key(format!("key `{key}`: {why}")));
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return refuse("empty or longer than 1024 bytes");
@@ -445,17 +457,19 @@ fn check_key(key: &str) -> BackendResult<Vec<&str>> {
     if key.starts_with('/') {
         return refuse("an absolute path");
     }
-    let segments: Vec<&str> = key.split('/').collect();
-    for seg in &segments {
-        if seg.is_empty() || *seg == "." || *seg == ".." {
+    let mut segments = Vec::new();
+    for seg in key.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
             return refuse("empty, `.` and `..` path segments are not allowed");
         }
         if seg.starts_with(TEMP_PREFIX) {
             return refuse("the name is reserved for temporary files");
         }
-        if seg.len() > MAX_SEGMENT_BYTES || !segment_ok_here(seg) {
-            return refuse("a path segment is not a valid file name here");
+        let name = escape_segment(seg);
+        if name.len() > MAX_SEGMENT_BYTES {
+            return refuse("a path segment is longer than 255 bytes (once escaped)");
         }
+        segments.push(name);
     }
     Ok(segments)
 }

@@ -140,6 +140,132 @@ fn round_trips_keys_when_they_hold_spaces_plus_unicode_and_dollar() {
     assert_eq!(listed, want);
 }
 
+const AWKWARD_KEYS: [&str; 12] = [
+    "d<e>",
+    "dir:x/a|b?c*",
+    "say \"hi\"/x",
+    "CON/NUL.txt",
+    "com1",
+    "trailing.",
+    "trailing /x ",
+    "%3C",
+    "%25/%63on",
+    "a%20",
+    "a;b",
+    "tab\there",
+];
+
+#[test]
+fn stores_escaped_names_when_keys_hold_what_windows_forbids() {
+    // Arrange
+    let dir = TempDir::new();
+    let server = adapter(&dir);
+    let mut c = client(&server, "a");
+    // Act
+    for (i, k) in AWKWARD_KEYS.iter().enumerate() {
+        c.put_object(PutObject::new(*k, vec![i as u8])).unwrap();
+    }
+    // Assert
+    let mut on_disk = files_under(&dir.path().join("bkt"));
+    on_disk.sort();
+    let mut want = [
+        "d%3Ce%3E",
+        "dir%3Ax/a%7Cb%3Fc%2A",
+        "say %22hi%22/x",
+        "%43ON/%4EUL.txt",
+        "%63om1",
+        "trailing%2E",
+        "trailing%20/x%20",
+        "%253C",
+        "%2525/%2563on",
+        "a%2520",
+        "a;b",
+        "tab%09here",
+    ]
+    .map(String::from);
+    want.sort();
+    assert_eq!(on_disk, want);
+    for (i, k) in AWKWARD_KEYS.iter().enumerate() {
+        assert_eq!(c.get_object(GetObject::new(*k)).unwrap().body, [i as u8]);
+    }
+}
+
+#[test]
+fn lists_like_the_memory_server_when_keys_need_escaping() {
+    // Arrange
+    let dir = TempDir::new();
+    let folder = adapter(&dir);
+    let memory = MemoryS3::new(Arc::new(FixedClock::new(T0)));
+    memory.add_credentials("ak", "sk");
+    memory.create_bucket("bkt");
+    let mut keys: Vec<&str> = AWKWARD_KEYS.to_vec();
+    keys.extend([
+        "a<", "a=", "a%3x", "a%", "a", "a;", "w<e>/f", "con/x", "CON.txt",
+    ]);
+    let mut cf = client(&folder, "f");
+    let config = Config::new(
+        "m",
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "sk"),
+    )
+    .unwrap();
+    let mut cm = S3Client::new(config, memory).with_sleeper(Box::new(NoSleep));
+    for k in &keys {
+        cf.put_object(PutObject::new(*k, b"x".to_vec())).unwrap();
+        cm.put_object(PutObject::new(*k, b"x".to_vec())).unwrap();
+    }
+    let queries = [
+        ("", None, 1000),
+        ("", None, 1),
+        ("", Some("/"), 2),
+        ("a", None, 3),
+        ("a<", None, 1000),
+        ("w<", Some("/"), 1000),
+        ("w<e>/", None, 1000),
+        ("CON", None, 1),
+        ("%", None, 1000),
+        ("trailing ", Some("/"), 1000),
+    ];
+    // Act / Assert
+    for (prefix, delimiter, max) in queries {
+        let request = |token: Option<String>| ListObjectsV2 {
+            prefix: prefix.into(),
+            delimiter: delimiter.map(str::to_string),
+            max_keys: Some(max),
+            continuation_token: token,
+            ..ListObjectsV2::default()
+        };
+        let on_folder = every_entry(&mut cf, &request);
+        let on_memory = every_entry(&mut cm, &request);
+        assert_eq!(
+            on_folder, on_memory,
+            "prefix {prefix:?} delimiter {delimiter:?} max {max}"
+        );
+    }
+}
+
+#[test]
+fn ignores_files_when_their_name_is_not_one_the_adapter_writes() {
+    // Arrange: `%25` is how the key `%` would be spelled only as `%`, so a file with this name
+    // is foreign and must not shadow a key.
+    let dir = TempDir::new();
+    let server = adapter(&dir);
+    let mut c = client(&server, "a");
+    fs::write(dir.path().join("bkt").join("%25"), b"stray").unwrap();
+    c.put_object(PutObject::new("%", b"real".to_vec())).unwrap();
+    // Act
+    let listed: Vec<String> = c
+        .list_all("", None)
+        .unwrap()
+        .into_iter()
+        .map(|o| o.key)
+        .collect();
+    // Assert
+    assert_eq!(listed, ["%"]);
+    assert_eq!(c.get_object(GetObject::new("%")).unwrap().body, b"real");
+}
+
 #[test]
 fn refuses_key_with_s3_error_when_it_would_leave_the_bucket_folder() {
     // Arrange

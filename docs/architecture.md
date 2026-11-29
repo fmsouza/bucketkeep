@@ -40,7 +40,10 @@ beside its target and is renamed into place, so a crash leaves the old object or
 a stray temporary file nobody lists. `put_if_absent` publishes the finished file with a hard
 link (one winner among racing writers, no lock); `If-Match`, deletes and the fallback for
 filesystems without hard links take an advisory lock on `<root>/.bk-lock`. Keys that could leave
-the bucket folder, or that cannot be file names, are refused with `400`. ETags are the MD5 of the
+the bucket folder are refused with `400`. Path segments a host filesystem could not hold
+(`<>:"|?*`, control characters, a trailing dot or space, device names like `CON`) are stored
+under a reversible `%XX` name on every platform (`adapter/escape.rs`), so the layout stays
+portable between systems; listings decode the names and order the decoded keys. ETags are the MD5 of the
 content, computed on demand; content types, user metadata and tags are not kept. `MemoryS3` is
 `S3Adapter<MemBackend>`, so the in-memory tests and the folder run one protocol implementation,
 and the `Replica` and `S3Client` suites run against both (`*_suites_test.rs`).
