@@ -15,7 +15,8 @@ use bucketkeep::s3::{
     Config, CopyObject, Credentials, GetObject, PutObject, S3Client, UploadOptions,
 };
 use bucketkeep::sync::{
-    CompactOptions, EncryptionKey, MemoryStateStore, Policy, PutOptions, Replica, ReplicaOptions,
+    ClientId, CompactOptions, EncryptionKey, ImportEntry, ImportOutcome, MemoryStateStore, Policy,
+    PutOptions, Replica, ReplicaOptions,
 };
 use bucketkeep::time::{Clock, SystemClock};
 
@@ -206,4 +207,43 @@ fn reads_back_encrypted_data_when_another_replica_has_the_key() {
     assert_eq!(b.get("secret/plan.txt").unwrap(), b"top secret");
     let keys = client(&s, "probe", &bucket).list_all("", None).unwrap();
     assert!(keys.iter().all(|o| !o.key.contains("secret")));
+}
+
+#[test]
+fn imports_history_once_when_two_replicas_race_on_a_real_server() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let entries = || {
+        (0..40u64).map(|i| {
+            let device = ["phone", "laptop", "tablet"][(i % 3) as usize];
+            ImportEntry::file(
+                &format!("old/{}.txt", i % 10),
+                format!("v{i}").into_bytes(),
+                ClientId::new(device).unwrap(),
+                1_600_000_000_000 + i * 1_000,
+            )
+        })
+    };
+    let mut a = replica(&s, "a", &bucket, ReplicaOptions::default());
+    let mut b = replica(&s, "b", &bucket, ReplicaOptions::default());
+    // Act
+    let (ra, rb) = std::thread::scope(|scope| {
+        let ha = scope.spawn(|| a.import("legacy", entries()).unwrap());
+        let hb = scope.spawn(|| b.import("legacy", entries()).unwrap());
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    let ran = [&ra, &rb]
+        .iter()
+        .filter(|r| r.outcome == ImportOutcome::Imported)
+        .count();
+    assert_eq!(ran, 1);
+    assert_eq!(a.get("old/9.txt").unwrap(), b"v39");
+    assert_eq!(b.get("old/9.txt").unwrap(), b"v39");
+    assert_eq!(a.state().len(), 40);
+    assert_eq!(b.state().len(), 40);
+    assert!(a.state().conflicts().is_empty());
 }

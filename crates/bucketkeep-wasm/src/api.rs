@@ -11,8 +11,9 @@ use bucketkeep::http::{Headers, HttpRequest, HttpResponse, Method, Transport};
 use bucketkeep::json::{self, Value};
 use bucketkeep::s3::{Addressing, Config, Credentials, RawRequest, S3Client, check_response};
 use bucketkeep::sync::{
-    Choice, ClientInfo, CompactOptions, EncryptionKey, Entry, MemoryStateStore, Policy, PutOptions,
-    Replica, ReplicaOptions, Retention, RevId, Revision, StateStore, SyncReport,
+    Choice, ClientId, ClientInfo, CompactOptions, EncryptionKey, Entry, ImportContent, ImportEntry,
+    ImportOutcome, ImportReport, ImportStatus, MemoryStateStore, Policy, PutOptions, Replica,
+    ReplicaOptions, Retention, RevId, Revision, StateStore, SyncReport,
 };
 use bucketkeep::time::{Clock, FixedClock};
 use bucketkeep::{Error, Result, TransportKind};
@@ -384,6 +385,73 @@ fn put_options(args: &Value) -> Result<PutOptions> {
     })
 }
 
+/// `{path, kind?, data_b64?, target?, client, hlc_ms, mtime_ms?, meta?}`; `kind` is `file`
+/// (the default), `dir`, `symlink` or `tombstone`.
+fn import_entry(item: &Value) -> Result<ImportEntry> {
+    let content = match item.get("kind").and_then(Value::as_str).unwrap_or("file") {
+        "file" => ImportContent::File(bytes_arg(item, "data_b64")?),
+        "dir" => ImportContent::Dir,
+        "symlink" => ImportContent::Symlink(str_arg(item, "target")?.to_string()),
+        "tombstone" => ImportContent::Tombstone,
+        other => {
+            return Err(Error::invalid(
+                "kind",
+                format!("`{other}`: use file, dir, symlink or tombstone"),
+            ));
+        }
+    };
+    let hlc_ms = u64_arg(item, "hlc_ms")?;
+    Ok(ImportEntry {
+        path: str_arg(item, "path")?.to_string(),
+        content,
+        original_client: ClientId::new(str_arg(item, "client")?)?,
+        hlc_ms,
+        mtime_ms: opt_u64(item, "mtime_ms").unwrap_or(hlc_ms),
+        meta: pairs(item.get("meta"))?,
+    })
+}
+
+fn import_report_value(r: &ImportReport) -> Value {
+    let (outcome, owner, expires_ms) = match &r.outcome {
+        ImportOutcome::Imported => ("imported", None, None),
+        ImportOutcome::AlreadyDone => ("already_done", None, None),
+        ImportOutcome::InProgress { owner, expires_ms } => {
+            ("in_progress", Some(owner.as_str()), Some(*expires_ms))
+        }
+    };
+    Value::object([
+        ("outcome", Value::from(outcome)),
+        ("owner", opt(owner)),
+        ("expires_ms", opt(expires_ms)),
+        ("imported", Value::from(r.imported as u64)),
+        ("skipped", Value::from(r.skipped as u64)),
+        ("commits", Value::from(r.commits as u64)),
+    ])
+}
+
+fn import_status_value(s: &ImportStatus) -> Value {
+    match s {
+        ImportStatus::NotStarted => Value::object([("state", Value::from("not_started"))]),
+        ImportStatus::InProgress { owner, expires_ms } => Value::object([
+            ("state", Value::from("in_progress")),
+            ("owner", Value::from(owner.as_str())),
+            ("expires_ms", Value::from(*expires_ms)),
+        ]),
+        ImportStatus::Done {
+            owner,
+            finished_ms,
+            imported,
+            skipped,
+        } => Value::object([
+            ("state", Value::from("done")),
+            ("owner", Value::from(owner.as_str())),
+            ("finished_ms", Value::from(*finished_ms)),
+            ("imported", Value::from(*imported)),
+            ("skipped", Value::from(*skipped)),
+        ]),
+    }
+}
+
 fn retention(args: &Value) -> Result<Retention> {
     let keep_last = match opt_u64(args, "keep_last") {
         Some(n) => Some(usize::try_from(n).map_err(|_| Error::invalid("keep_last", "too large"))?),
@@ -504,6 +572,8 @@ impl Api {
         let r = match op {
             "replica.put"
             | "replica.put_many"
+            | "replica.import"
+            | "replica.import_status"
             | "replica.put_dir"
             | "replica.put_symlink"
             | "replica.get"
@@ -552,6 +622,14 @@ impl Api {
                     Value::Array(ids.iter().map(|i| Value::from(i.to_string())).collect()),
                 )])
             }
+            "replica.import" => {
+                let items = arg(args, "entries")?
+                    .as_array()
+                    .ok_or_else(|| Error::invalid("argument", "`entries` must be an array"))?;
+                let entries = items.iter().map(import_entry).collect::<Result<Vec<_>>>()?;
+                import_report_value(&r.import(str_arg(args, "id")?, entries.into_iter())?)
+            }
+            "replica.import_status" => import_status_value(&r.import_status(str_arg(args, "id")?)?),
             "replica.put_dir" => rev(&Value::from(
                 r.put_dir(str_arg(args, "path")?, put_options(args)?)?
                     .to_string(),

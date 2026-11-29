@@ -85,6 +85,11 @@ pub struct Revision {
 }
 
 /// One journal entry: revisions a client wrote together, numbered `seq` in its journal.
+///
+/// Every revision belongs to the writer, except in an *imported* commit (`Replica::import`),
+/// which carries revisions of the clients whose history was imported. Such a commit is marked
+/// `"imported":true` on the bucket (written automatically whenever a revision has another
+/// client than the commit), and only a marked commit may hold foreign revisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Commit {
     /// Writer.
@@ -275,20 +280,24 @@ impl Revision {
 impl Commit {
     /// The JSON stored in the journal.
     pub fn to_json(&self) -> String {
-        Value::object([
+        let mut pairs = vec![
             ("v", Value::from(RECORD_FORMAT)),
             ("client", Value::from(self.client.as_str())),
             ("seq", Value::from(self.seq)),
             ("hlc", Value::from(self.hlc.encode())),
-            (
-                "revisions",
-                Value::Array(self.revisions.iter().map(Revision::to_value).collect()),
-            ),
-        ])
-        .to_json()
+        ];
+        if self.revisions.iter().any(|r| r.client != self.client) {
+            pairs.push(("imported", Value::from(true)));
+        }
+        pairs.push((
+            "revisions",
+            Value::Array(self.revisions.iter().map(Revision::to_value).collect()),
+        ));
+        Value::object(pairs).to_json()
     }
 
-    /// Parse and validate a journal entry. Every revision must belong to the commit's client.
+    /// Parse and validate a journal entry. Every revision must belong to the commit's client,
+    /// unless the commit is marked as imported.
     pub fn from_json(text: &str) -> Result<Self> {
         let v = json::parse(text)?;
         let bad = |why: &str| Error::parse("commit", why.to_string());
@@ -320,7 +329,8 @@ impl Commit {
             .iter()
             .map(Revision::from_value)
             .collect::<Result<_>>()?;
-        if revisions.iter().any(|r| r.client != client) {
+        let imported = v.get("imported").and_then(Value::as_bool).unwrap_or(false);
+        if !imported && revisions.iter().any(|r| r.client != client) {
             return Err(bad("a revision belongs to another client"));
         }
         if revisions.iter().any(|r| r.hlc > hlc) {
@@ -399,11 +409,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_commit_when_revision_belongs_to_another_client() {
+    fn rejects_commit_when_revision_belongs_to_another_client_without_the_imported_mark() {
         // Arrange
         let mut r = rev(1, Kind::Tombstone);
         let other = ClientId::new("c2").unwrap();
         r.rev = RevId::new(r.hlc, &other, 1);
+        r.client = other;
+        let commit = Commit {
+            client: ClientId::new("c1").unwrap(),
+            seq: 1,
+            hlc: r.hlc,
+            revisions: vec![r],
+        };
+        let unmarked = commit.to_json().replace("\"imported\":true,", "");
+        // Act
+        let out = Commit::from_json(&unmarked);
+        // Assert
+        assert!(out.is_err());
+    }
+
+    #[test]
+    fn round_trips_commit_when_revisions_are_imported_from_another_client() {
+        // Arrange
+        let mut r = rev(1, Kind::Tombstone);
+        let other = ClientId::new("c2").unwrap();
+        r.rev = RevId::new(r.hlc, &other, 1);
+        r.client = other;
         let commit = Commit {
             client: ClientId::new("c1").unwrap(),
             seq: 1,
@@ -411,9 +442,11 @@ mod tests {
             revisions: vec![r],
         };
         // Act
-        let out = Commit::from_json(&commit.to_json());
+        let text = commit.to_json();
+        let back = Commit::from_json(&text).unwrap();
         // Assert
-        assert!(out.is_err());
+        assert!(text.contains("\"imported\":true"));
+        assert_eq!(back, commit);
     }
 
     #[test]
