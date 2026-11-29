@@ -8,23 +8,22 @@ use crate::sync::{
     Change, ChangeKind, CompactOptions, EncryptionKey, MAX_FUTURE_MS, MemoryStateStore, Origin,
     Policy, PutOptions, Replica, ReplicaOptions, StateStore,
 };
-use crate::testing::MemoryS3;
 use crate::time::FixedClock;
 
 const T0: u64 = 1_764_400_000_000;
 const DAY: u64 = 86_400_000;
 const HOUR: u64 = 3_600_000;
 
-type Rep = Replica<MemoryS3, MemoryStateStore>;
+type Rep = Replica<Server, MemoryStateStore>;
 
 struct Net {
-    server: MemoryS3,
+    server: Server,
     clock: Arc<FixedClock>,
 }
 
 fn net() -> Net {
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     Net { server, clock }
@@ -771,7 +770,7 @@ impl StateStore for CountingStore {
     }
 }
 
-type CountedRep = Replica<MemoryS3, CountingStore>;
+type CountedRep = Replica<Server, CountingStore>;
 
 fn open_counting(net: &Net, id: &str) -> (CountedRep, CountingStore) {
     let store = CountingStore::default();

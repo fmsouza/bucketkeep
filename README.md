@@ -406,6 +406,38 @@ written to a temporary file and renamed into place, writes never go through a sy
 directory, and symlinks pointing out of the tree are not created. Apps that walk their own
 trees can use `sync::reconcile::plan` and `fs::apply` separately.
 
+## Storage without an S3 endpoint
+
+A NAS share, an external disk or a folder another tool already syncs has no S3 endpoint. The
+S3 adapter answers the requests `S3Client` builds from such storage, keeping the S3 object
+layout, so everything above works unchanged:
+
+```rust
+use std::sync::Arc;
+use bucketkeep::adapter::{DirBackend, S3Adapter};
+use bucketkeep::s3::{Config, Credentials, S3Client};
+use bucketkeep::time::SystemClock;
+
+let server = S3Adapter::with_backend(DirBackend::new("/Volumes/share/bk")?, Arc::new(SystemClock));
+server.create_bucket("notes");                       // the folder /Volumes/share/bk/notes
+let config = Config::new("laptop", "http://127.0.0.1:9", "notes", Credentials::new("-", "-"))?;
+let replica = Replica::open(S3Client::new(config, server), options, store)?;
+```
+
+Objects are files at `<root>/<bucket>/<key>`, written to a temporary file and renamed into place
+(a crash never leaves a half-written object visible), so the folder can be uploaded to a real
+bucket with `rclone` or `mc mirror` and a replica opened over S3 carries on. The one exception
+to that layout: a path segment the host filesystem might not store (characters Windows forbids,
+`<>:"|?*` and control characters; a trailing dot or space; device names such as `CON`) is saved
+under a reversible `%XX` name, the same on every platform so the folder moves between systems
+(`d<e>` is the file `d%3Ce%3E`); listings decode it, and an upload with `rclone` carries the
+escaped name. Everything else, `%` in URL-encoded keys included, keeps its name. Two adapters (or
+processes) over one folder converge: `If-None-Match` is decided by the filesystem and `If-Match`
+by an advisory lock on `<root>/.bk-lock`. Limits: use a case-sensitive filesystem; ETags are
+content MD5s computed when asked; content types, user metadata, tags, versions and bucket
+configuration are not kept. `DirBackend` is native only (not built for `wasm32`); implement
+`adapter::ObjectBackend` to put the same protocol over other storage.
+
 ## WebAssembly
 
 `bucketkeep-X.Y.Z.wasm` (target `wasm32-unknown-unknown`) exports:

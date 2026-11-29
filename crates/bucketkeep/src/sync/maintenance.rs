@@ -415,5 +415,5 @@ fn seq_of(key: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[path = "maintenance_test.rs"]
+#[path = "maintenance_suites_test.rs"]
 mod tests;

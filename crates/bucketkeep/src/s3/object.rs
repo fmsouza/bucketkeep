@@ -548,5 +548,5 @@ pub(crate) fn write_output(resp: &HttpResponse) -> PutObjectOutput {
 }
 
 #[cfg(test)]
-#[path = "object_test.rs"]
+#[path = "object_suites_test.rs"]
 mod tests;

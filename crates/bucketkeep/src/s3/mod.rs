@@ -13,11 +13,8 @@ mod object;
 mod retry;
 
 #[cfg(test)]
-#[path = "progress_test.rs"]
+#[path = "progress_suites_test.rs"]
 mod progress_tests;
-#[cfg(test)]
-#[path = "test_support_test.rs"]
-mod test_support;
 
 pub use bucket::{BucketInfo, VersioningStatus};
 pub use client::{Observer, OpEvent, RawRequest, S3Client, check_response};

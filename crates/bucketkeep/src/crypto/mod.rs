@@ -14,7 +14,7 @@ pub mod sha256;
 pub use ct::ct_eq;
 pub use hkdf::hkdf_sha256;
 pub use hmac::{HmacSha256, hmac_sha256};
-pub use md5::md5;
+pub use md5::{Md5Hasher, md5};
 pub use pbkdf2::pbkdf2_hmac_sha256;
 pub use sha256::{Sha256, sha256};
 

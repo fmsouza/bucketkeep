@@ -8,9 +8,11 @@
     reason = "test helpers fail the test on any error"
 )]
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bucketkeep::adapter::{DirBackend, S3Adapter};
 use bucketkeep::http::{HttpRequest, Method, StdTransport, StdTransportOptions, Transport, Url};
 use bucketkeep::s3::{
     Config, CopyObject, Credentials, GetObject, PutObject, S3Client, UploadOptions,
@@ -248,6 +250,74 @@ fn imports_history_once_when_two_replicas_race_on_a_real_server() {
     assert_eq!(a.state().len(), 40);
     assert_eq!(b.state().len(), 40);
     assert!(a.state().conflicts().is_empty());
+}
+
+/// Every file under `dir` as (key, bytes), keys with `/` separators.
+fn files_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((d, rel)) = stack.pop() {
+        for item in std::fs::read_dir(&d).unwrap() {
+            let item = item.unwrap();
+            let name = item.file_name().into_string().unwrap();
+            if item.file_type().unwrap().is_dir() {
+                stack.push((item.path(), format!("{rel}{name}/")));
+            } else {
+                out.push((format!("{rel}{name}"), std::fs::read(item.path()).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn continues_a_folder_replica_when_its_objects_are_copied_to_a_real_server() {
+    // Arrange: a replica that lives in a folder, behind the S3 adapter.
+    let Some(s) = server() else { return };
+    let folder = std::env::temp_dir().join(format!("bucketkeep-{}", bucket_name()));
+    let adapter = S3Adapter::with_backend(DirBackend::new(&folder).unwrap(), Arc::new(SystemClock));
+    adapter.create_bucket("local");
+    let local = |id: &str| {
+        let config = Config::new(id, "http://127.0.0.1:9", "local", s.credentials.clone()).unwrap();
+        S3Client::new(config, adapter.clone())
+    };
+    let opts = || ReplicaOptions {
+        inline_max: 64,
+        ..ReplicaOptions::default()
+    };
+    let mut a = Replica::open(local("a"), opts(), MemoryStateStore::new()).unwrap();
+    let big = bytes(300_000, 9);
+    a.put("docs/big.bin", &big, PutOptions::default()).unwrap();
+    a.put("docs/a b+ç$.txt", b"folder", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    // Act: copy every object, byte for byte, to a bucket on the real server (what
+    // `mc mirror` does with the folder), then open a replica there and carry on.
+    let bucket = fresh_bucket(&s);
+    let mut mirror = client(&s, "mirror", &bucket);
+    let copied = files_of(&folder.join("local"));
+    for (key, body) in &copied {
+        mirror
+            .put_object(PutObject::new(key.as_str(), body.clone()))
+            .unwrap();
+    }
+    let mut b = replica(&s, "b", &bucket, opts());
+    b.sync().unwrap();
+    b.put("docs/more.txt", b"on s3", PutOptions::default())
+        .unwrap();
+    b.sync().unwrap();
+    // Assert
+    let remote = client(&s, "probe", &bucket).list_all("", None).unwrap();
+    let mut remote_keys: Vec<&str> = remote.iter().map(|o| o.key.as_str()).collect();
+    remote_keys.sort_unstable();
+    let local_keys: Vec<&str> = copied.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(local_keys.iter().all(|k| remote_keys.contains(k)));
+    assert_eq!(b.get("docs/big.bin").unwrap(), big);
+    assert_eq!(b.get("docs/a b+ç$.txt").unwrap(), b"folder");
+    assert_eq!(b.get("docs/more.txt").unwrap(), b"on s3");
+    assert!(b.state().conflicts().is_empty());
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]

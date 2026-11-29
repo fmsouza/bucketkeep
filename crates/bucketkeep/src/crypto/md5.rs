@@ -8,10 +8,42 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     md5::Md5::digest(data).into()
 }
 
+/// MD5 over data that arrives in pieces (for files too large to hold in memory).
+#[derive(Debug, Clone, Default)]
+pub struct Md5Hasher(md5::Md5);
+
+impl Md5Hasher {
+    /// A hasher that has seen nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feed `data`.
+    pub fn update(&mut self, data: &[u8]) {
+        md5::Digest::update(&mut self.0, data);
+    }
+
+    /// The digest of everything fed so far.
+    pub fn finish(self) -> [u8; 16] {
+        self.0.finalize().into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::hex;
+
+    #[test]
+    fn matches_one_shot_digest_when_data_arrives_in_pieces() {
+        // Arrange
+        let mut h = Md5Hasher::new();
+        // Act
+        h.update(b"message ");
+        h.update(b"digest");
+        // Assert
+        assert_eq!(h.finish(), md5(b"message digest"));
+    }
 
     #[test]
     fn matches_rfc1321_suite_when_hashing_reference_inputs() {

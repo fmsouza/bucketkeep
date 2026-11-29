@@ -388,5 +388,5 @@ impl<T: crate::http::Transport, S: StateStore> super::Replica<T, S> {
 }
 
 #[cfg(test)]
-#[path = "persist_test.rs"]
+#[path = "persist_suites_test.rs"]
 mod tests;

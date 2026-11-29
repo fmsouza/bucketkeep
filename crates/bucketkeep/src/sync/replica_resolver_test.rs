@@ -10,7 +10,7 @@ use crate::sync::resolver::{
 use crate::sync::{LogicalPath, resolver};
 use crate::{Error, Result};
 
-type Node = Replica<MemoryS3, MemoryStateStore>;
+type Node = Replica<Server, MemoryStateStore>;
 
 fn with_resolver(r: impl ConflictResolver + 'static) -> ReplicaOptions {
     ReplicaOptions {

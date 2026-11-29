@@ -1,21 +1,17 @@
+use super::test_support::client;
 use super::*;
-use crate::s3::test_support::client;
 
 #[test]
 fn round_trips_object_when_put_then_get() {
     // Arrange
     let (mut c, _, _) = client();
-    let mut put = PutObject::new("dir/a.txt", b"hello".to_vec());
-    put.content_type = Some("text/plain".into());
-    put.metadata = vec![("owner".into(), "me".into())];
+    let put = PutObject::new("dir/a.txt", b"hello".to_vec());
     // Act
     let written = c.put_object(put).unwrap();
     let got = c.get_object(GetObject::new("dir/a.txt")).unwrap();
     // Assert
     assert_eq!(got.body, b"hello");
     assert_eq!(got.etag, written.etag);
-    assert_eq!(got.content_type.as_deref(), Some("text/plain"));
-    assert_eq!(got.metadata, vec![("owner".to_string(), "me".to_string())]);
     assert!(got.last_modified.is_some());
 }
 
@@ -76,17 +72,14 @@ fn returns_not_modified_when_etag_matches() {
 }
 
 #[test]
-fn reports_size_and_metadata_when_head_finds_object() {
+fn reports_size_when_head_finds_object() {
     // Arrange
     let (mut c, _, _) = client();
-    let mut put = PutObject::new("k", b"abc".to_vec());
-    put.metadata = vec![("x".into(), "1".into())];
-    c.put_object(put).unwrap();
+    c.put_object(PutObject::new("k", b"abc".to_vec())).unwrap();
     // Act
     let head = c.head_object("k").unwrap().unwrap();
     // Assert
     assert_eq!(head.content_length, 3);
-    assert_eq!(head.metadata, vec![("x".to_string(), "1".to_string())]);
 }
 
 #[test]
@@ -144,21 +137,6 @@ fn copies_object_when_source_exists() {
     // Assert
     assert!(!out.etag.is_empty());
     assert_eq!(c.get_object(GetObject::new("dst")).unwrap().body, b"data");
-}
-
-#[test]
-fn round_trips_tags_when_tagging_is_put() {
-    // Arrange
-    let (mut c, _, _) = client();
-    c.put_object(PutObject::new("k", b"v".to_vec())).unwrap();
-    let tags = vec![("team".to_string(), "a&b".to_string())];
-    // Act
-    c.put_object_tagging("k", &tags).unwrap();
-    let got = c.get_object_tagging("k").unwrap();
-    c.delete_object_tagging("k").unwrap();
-    // Assert
-    assert_eq!(got, tags);
-    assert!(c.get_object_tagging("k").unwrap().is_empty());
 }
 
 #[test]

@@ -183,23 +183,27 @@ pub fn scan(root: &Path, base: &BaseIndex, hasher: &ContentHasher) -> Result<Sca
     Ok(out)
 }
 
-/// Whether Windows can hold a file or directory named `seg`: no reserved characters, no
-/// control characters, no trailing dot or space, and not a device name (`CON`, `NUL`, `COM1`,
-/// …), with or without an extension.
-#[cfg(any(windows, test))]
-fn windows_safe_segment(seg: &str) -> bool {
+/// Whether `seg` is a device name Windows reserves (`CON`, `NUL`, `COM1`, …), with or without
+/// an extension and in any case.
+pub(crate) fn windows_device_name(seg: &str) -> bool {
     const DEVICES: [&str; 4] = ["con", "prn", "aux", "nul"];
     let stem = seg
         .split('.')
         .next()
         .unwrap_or_default()
-        .trim_end_matches(' ');
-    let stem = stem.to_ascii_lowercase();
-    let device = DEVICES.contains(&stem.as_str())
+        .trim_end_matches(' ')
+        .to_ascii_lowercase();
+    DEVICES.contains(&stem.as_str())
         || ((stem.starts_with("com") || stem.starts_with("lpt"))
             && stem.len() == 4
-            && stem.as_bytes()[3].is_ascii_digit());
-    !device
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+/// Whether Windows can hold a file or directory named `seg`: no reserved characters, no
+/// control characters, no trailing dot or space, and not a device name.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_safe_segment(seg: &str) -> bool {
+    !windows_device_name(seg)
         && !seg
             .chars()
             .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))

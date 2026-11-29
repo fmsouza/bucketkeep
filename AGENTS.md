@@ -12,10 +12,11 @@ Spec: `docs/superpowers/specs/2026-11-29-bucketkeep-design.md`. Architecture: `d
 | HTTP model, URL, std transport | `crates/bucketkeep/src/http/` |
 | Signing | `crates/bucketkeep/src/sigv4.rs` |
 | An S3 operation | `crates/bucketkeep/src/s3/` (`object.rs`, `bucket.rs`, `list.rs`, `multipart.rs`) |
+| S3 protocol served from other storage (listings, conditional writes, multipart) | `crates/bucketkeep/src/adapter/server.rs` (`S3Adapter`); storage itself behind `ObjectBackend` in `adapter/backend.rs`, the folder one in `adapter/dir.rs` |
 | Sync engine behaviour | `crates/bucketkeep/src/sync/` (`replica.rs`, `fold.rs`, `conflict.rs`, `maintenance.rs`, …) |
-| Local filesystem behaviour | `crates/bucketkeep/src/fs.rs` (the only module allowed `std::fs` besides `sync/state.rs`) |
+| Local filesystem behaviour | `crates/bucketkeep/src/fs.rs` (the only module allowed `std::fs` besides `sync/state.rs` and the folder backend `adapter/dir.rs`) |
 | A WASM op | `crates/bucketkeep-wasm/src/api.rs` (safe); `abi.rs` only for the raw exports |
-| An in-memory S3 behaviour for tests | `crates/bucketkeep/src/testing/memory_s3.rs` |
+| An in-memory S3 behaviour for tests | `crates/bucketkeep/src/testing/mem_backend.rs` (the protocol itself is `adapter/server.rs`) |
 | A real-server check | `crates/bucketkeep/tests/s3_compat.rs` |
 
 ## Golden rules (enforced by clippy, lanekeep or a test)

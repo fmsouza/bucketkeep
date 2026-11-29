@@ -2,10 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::test_support::{T0, client};
 use super::*;
 use crate::http::{HttpRequest, HttpResponse, Method, Transport};
-use crate::s3::test_support::{T0, client};
-use crate::testing::{Fault, MemoryS3};
+use crate::testing::Fault;
 use crate::time::{Clock, FixedClock, SystemClock};
 use crate::{CallOptions, CancelToken, Error, Phase, ProgressEvent, Result, TransportKind};
 
@@ -31,11 +31,11 @@ fn shape(events: &Events) -> Vec<(Phase, u64, Option<u64>)> {
         .collect()
 }
 
-type Run = Box<dyn Fn(&mut S3Client<MemoryS3>) -> Result<()>>;
+type Run = Box<dyn Fn(&mut S3Client<Server>) -> Result<()>>;
 
 fn method<R: 'static>(
     name: &'static str,
-    f: impl Fn(&mut S3Client<MemoryS3>) -> Result<R> + 'static,
+    f: impl Fn(&mut S3Client<Server>) -> Result<R> + 'static,
 ) -> (&'static str, Run) {
     (name, Box::new(move |c| f(c).map(|_| ())))
 }
@@ -311,7 +311,7 @@ fn stops_waiting_when_token_is_raised_during_backoff() {
 fn returns_within_a_slice_when_a_real_backoff_is_cancelled() {
     // Arrange: a first failure, then a back-off of seconds that the token cuts short.
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     server.fail_next(|r| r.method == Method::Put, Fault::Status(503, "SlowDown"));

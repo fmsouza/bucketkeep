@@ -4,23 +4,22 @@ use super::*;
 use crate::http::Method;
 use crate::s3::{Config, Credentials, S3Client};
 use crate::sync::{MemoryStateStore, Replica, ReplicaOptions};
-use crate::testing::MemoryS3;
 use crate::time::FixedClock;
 
 struct Net {
-    server: MemoryS3,
+    server: Server,
     clock: Arc<FixedClock>,
 }
 
 fn net() -> Net {
     let clock = Arc::new(FixedClock::new(1_764_400_000_000));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     Net { server, clock }
 }
 
-fn client(net: &Net) -> S3Client<MemoryS3> {
+fn client(net: &Net) -> S3Client<Server> {
     let config = Config::new(
         "c",
         "http://127.0.0.1:9000",

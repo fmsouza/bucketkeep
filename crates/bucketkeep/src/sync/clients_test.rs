@@ -6,20 +6,20 @@ use crate::s3::{Config, Credentials, S3Client};
 use crate::sync::{
     CompactOptions, EncryptionKey, MemoryStateStore, PutOptions, Replica, ReplicaOptions,
 };
-use crate::testing::{Fault, MemoryS3};
+use crate::testing::Fault;
 use crate::time::FixedClock;
 
 const T0: u64 = 1_764_400_000_000;
 const HOUR: u64 = 3_600_000;
 
 struct Net {
-    server: MemoryS3,
+    server: Server,
     clock: Arc<FixedClock>,
 }
 
 fn net() -> Net {
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     Net { server, clock }
@@ -40,7 +40,7 @@ fn named(name: &str) -> ReplicaOptions {
     }
 }
 
-fn open_with(net: &Net, id: &str, opts: ReplicaOptions) -> Replica<MemoryS3, MemoryStateStore> {
+fn open_with(net: &Net, id: &str, opts: ReplicaOptions) -> Replica<Server, MemoryStateStore> {
     let config = Config::new(
         id,
         "http://127.0.0.1:9000",

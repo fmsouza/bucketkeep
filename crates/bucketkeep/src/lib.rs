@@ -4,6 +4,7 @@
 //! [`http::Transport`] moves the bytes.
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 pub mod crypto;
 pub mod encoding;
 mod error;
