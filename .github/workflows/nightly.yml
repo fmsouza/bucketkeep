@@ -89,6 +89,7 @@ jobs:
       - run: rustup toolchain install
       - name: Stamp the version
         run: |
+          cargo fetch --locked
           sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/; s/^bucketkeep = \{ version = \"[^\"]*\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace --offline
           grep -q "^version = \"$VERSION\"" Cargo.toml

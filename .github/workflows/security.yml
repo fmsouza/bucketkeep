@@ -1,6 +1,5 @@
 name: security
-# Fresh advisories daily (a dependency-free crate can still be hit through the toolchain or the
-# CI tools), and the OpenSSF Scorecard of the repository's supply-chain practices.
+# Fresh advisories daily (for the crates bucketkeep depends on and the CI tools), and the OpenSSF Scorecard of the repository's supply-chain practices.
 on:
   push:
     branches: [main]

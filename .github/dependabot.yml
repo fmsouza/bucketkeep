@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # The crate has no dependencies; actions are the supply chain to watch. Pins stay SHA + tag.
+  # Actions: pins stay SHA + tag.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -11,4 +11,17 @@ updates:
       prefix: ci
     groups:
       actions:
+        patterns: ['*']
+  # Crates: lockfile and manifest bumps ship as fixes in the next nightly release.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: fix
+      include: scope
+    groups:
+      crates:
         patterns: ['*']
