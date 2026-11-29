@@ -11,9 +11,10 @@ use bucketkeep::http::{Headers, HttpRequest, HttpResponse, Method, Transport};
 use bucketkeep::json::{self, Value};
 use bucketkeep::s3::{Addressing, Config, Credentials, RawRequest, S3Client, check_response};
 use bucketkeep::sync::{
-    Choice, ClientId, ClientInfo, CompactOptions, EncryptionKey, Entry, ImportContent, ImportEntry,
-    ImportOutcome, ImportReport, ImportStatus, MemoryStateStore, Policy, PutOptions, Replica,
-    ReplicaOptions, Retention, RevId, Revision, StateStore, SyncReport,
+    Change, ChangeKind, Choice, ClientId, ClientInfo, CompactOptions, Cursor, EncryptionKey, Entry,
+    ImportContent, ImportEntry, ImportOutcome, ImportReport, ImportStatus, MemoryStateStore,
+    Policy, PutOptions, Replica, ReplicaOptions, Retention, RevId, Revision, StateStore,
+    SyncReport,
 };
 use bucketkeep::time::{Clock, FixedClock};
 use bucketkeep::{Error, Result, TransportKind};
@@ -176,6 +177,10 @@ fn options(args: &Value) -> Result<ReplicaOptions> {
     if let Some(b) = v.get("skip_damaged").and_then(Value::as_bool) {
         o.skip_damaged = b;
     }
+    if let Some(n) = opt_u64(v, "change_feed_limit") {
+        o.change_feed_limit =
+            usize::try_from(n).map_err(|_| Error::invalid("change_feed_limit", "too large"))?;
+    }
     if let Some(i) = v.get("client_info").filter(|i| !matches!(i, Value::Null)) {
         o.client_info = Some(ClientInfo {
             name: str_arg(i, "name")?.to_string(),
@@ -278,6 +283,7 @@ fn error_value(e: &Error) -> Value {
         Error::Unsupported(_) => "unsupported",
         Error::Conflict(_) => "conflict",
         Error::Io(_) => "io",
+        Error::CursorExpired => "cursor_expired",
         _ => "other",
     };
     let mut fields = vec![
@@ -339,6 +345,30 @@ fn revision_value(r: &Revision) -> Value {
     ])
 }
 
+fn change_value(c: &Change) -> Value {
+    let from = match &c.kind {
+        ChangeKind::Moved { from } => Value::from(from.as_str()),
+        _ => Value::Null,
+    };
+    Value::object([
+        ("path", Value::from(c.path.as_str())),
+        ("kind", Value::from(c.kind.as_str())),
+        ("from", from),
+        ("rev", Value::from(c.rev.to_string())),
+        (
+            "previous",
+            opt(c.previous.as_ref().map(ToString::to_string)),
+        ),
+        ("client", Value::from(c.client.as_str())),
+        ("hlc", Value::from(c.hlc.encode())),
+        ("origin", Value::from(c.origin.as_str())),
+    ])
+}
+
+fn changes_value(changes: &[Change]) -> Value {
+    Value::Array(changes.iter().map(change_value).collect())
+}
+
 fn report_value(r: &SyncReport) -> Value {
     Value::object([
         ("pulled", Value::from(r.pulled as u64)),
@@ -370,6 +400,7 @@ fn report_value(r: &SyncReport) -> Value {
                     .collect(),
             ),
         ),
+        ("changes", changes_value(&r.changes)),
     ])
 }
 
@@ -589,6 +620,8 @@ impl Api {
             | "replica.push"
             | "replica.sync"
             | "replica.pending"
+            | "replica.changes_since"
+            | "replica.change_cursor"
             | "replica.clients"
             | "replica.forget_client"
             | "replica.compact"
@@ -715,6 +748,17 @@ impl Api {
             "replica.push" => report_value(&r.push()?),
             "replica.sync" => report_value(&r.sync()?),
             "replica.pending" => Value::object([("pending", Value::from(r.pending() as u64))]),
+            "replica.changes_since" => {
+                let (changes, cursor) =
+                    r.changes_since(&Cursor::parse(str_arg(args, "cursor")?)?)?;
+                Value::object([
+                    ("changes", changes_value(&changes)),
+                    ("cursor", Value::from(cursor.as_str())),
+                ])
+            }
+            "replica.change_cursor" => {
+                Value::object([("cursor", Value::from(r.change_cursor().as_str()))])
+            }
             "replica.clients" => Value::Array(
                 r.clients()?
                     .iter()

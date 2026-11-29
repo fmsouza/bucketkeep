@@ -526,6 +526,121 @@ fn lists_clients_when_options_name_them_and_forgets_own_record() {
     assert_eq!(ok(&after).as_array().unwrap().len(), 1);
 }
 
+fn put(api: &mut Api, h: u64, path: &str) {
+    ok(&call(
+        api,
+        "replica.put",
+        &format!(r#"{{"handle":{h},"path":"{path}","data_b64":"MQ=="}}"#),
+    ));
+}
+
+fn sync(api: &mut Api, h: u64) -> Value {
+    ok(&call(api, "replica.sync", &format!(r#"{{"handle":{h}}}"#))).clone()
+}
+
+#[test]
+fn lists_changed_paths_in_the_report_when_a_remote_replica_writes() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    let b = open(&mut api, "b", "");
+    put(&mut api, a, "x/one");
+    put(&mut api, a, "x/two");
+    sync(&mut api, a);
+    sync(&mut api, b);
+    ok(&call(
+        &mut api,
+        "replica.rename",
+        &format!(r#"{{"handle":{a},"from":"x/one","to":"x/uno"}}"#),
+    ));
+    sync(&mut api, a);
+    // Act
+    let report = sync(&mut api, b);
+    // Assert
+    let changes = report.get("changes").and_then(Value::as_array).unwrap();
+    assert_eq!(changes.len(), 1, "{}", report.to_json());
+    let c = &changes[0];
+    let text = |k: &str| c.get(k).and_then(Value::as_str);
+    assert_eq!(text("path"), Some("x/uno"));
+    assert_eq!(text("kind"), Some("moved"));
+    assert_eq!(text("from"), Some("x/one"));
+    assert_eq!(text("client"), Some("a"));
+    assert_eq!(text("origin"), Some("remote"));
+    assert!(text("rev").is_some() && text("hlc").is_some());
+    assert!(matches!(c.get("previous"), Some(Value::Null)));
+}
+
+#[test]
+fn resumes_from_a_stored_cursor_when_changes_since_is_called() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    let start = ok(&call(
+        &mut api,
+        "replica.change_cursor",
+        &format!(r#"{{"handle":{a}}}"#),
+    ))
+    .get("cursor")
+    .and_then(Value::as_str)
+    .unwrap()
+    .to_string();
+    put(&mut api, a, "p");
+    put(&mut api, a, "q");
+    // Act
+    let first = call(
+        &mut api,
+        "replica.changes_since",
+        &format!(r#"{{"handle":{a},"cursor":"{start}"}}"#),
+    );
+    let next = ok(&first).get("cursor").and_then(Value::as_str).unwrap();
+    let rest = call(
+        &mut api,
+        "replica.changes_since",
+        &format!(r#"{{"handle":{a},"cursor":"{next}"}}"#),
+    );
+    // Assert
+    let changes = ok(&first).get("changes").and_then(Value::as_array).unwrap();
+    let paths: Vec<_> = changes
+        .iter()
+        .map(|c| c.get("path").and_then(Value::as_str).unwrap())
+        .collect();
+    assert_eq!(paths, ["p", "q"]);
+    assert_eq!(
+        changes[0].get("origin").and_then(Value::as_str),
+        Some("local")
+    );
+    assert!(
+        ok(&rest)
+            .get("changes")
+            .and_then(Value::as_array)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn reports_cursor_expired_when_the_feed_no_longer_reaches_the_cursor() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", r#","options":{"change_feed_limit":1}"#);
+    put(&mut api, a, "p");
+    put(&mut api, a, "q");
+    // Act
+    let from_start = call(
+        &mut api,
+        "replica.changes_since",
+        &format!(r#"{{"handle":{a},"cursor":"0"}}"#),
+    );
+    let garbage = call(
+        &mut api,
+        "replica.changes_since",
+        &format!(r#"{{"handle":{a},"cursor":"nope"}}"#),
+    );
+    // Assert
+    assert_eq!(err_kind(&from_start), "cursor_expired");
+    assert_eq!(err_kind(&garbage), "invalid_input");
+}
+
 #[test]
 fn imports_history_once_when_entries_carry_original_clients() {
     // Arrange

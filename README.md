@@ -182,6 +182,33 @@ what it staged stays staged. The replica still keeps every revision in memory (s
 `prefer_edit` (on by default) makes an edit win over a concurrent delete. Nothing is ever lost:
 every losing revision stays in `history()` until compaction's retention drops it.
 
+### What changed
+
+`sync()` (and `pull()`/`push()`) returns `SyncReport::changes`: one `Change { path, kind, rev,
+previous, client, hlc, origin }` for every path whose visible state changed during the pull, in
+clock order. `kind` is `Added`, `Modified`, `Deleted` or `Moved { from }` (a rename is one change,
+not a delete plus an add). Remote commits, snapshot adoption and conflict settlement all count; a
+path that ends up showing what it showed before (a losing remote edit, a merge that copies the
+winner) is not listed. The cost is proportional to the paths that changed, not to the size of the
+namespace.
+
+```rust
+let mut cursor = Cursor::parse(&saved_cursor_text)?;    // or replica.change_cursor() on first run
+let (changes, next) = replica.changes_since(&cursor)?;  // survives a crash: it reads saved state
+apply_to_disk(&changes)?;
+save(next.as_str());                                    // only after applying
+```
+
+The same changes are kept in a feed inside the local state, written by the same atomic save as the
+folded revisions, so a crash between `sync()` and applying its changes loses nothing, and a pull
+that crashed before saving simply runs again without leaving duplicates. The feed also records
+the app's own `put`/`delete`/`rename`/`restore`/`resolve` as `Origin::Local` (`Remote` is what a
+pull brought, including the copies and merges that settle a conflict). It keeps the newest
+`change_feed_limit` entries (10 000); a cursor older than that, or from other state (the state
+was lost), fails with `Error::CursorExpired`: rescan with `list("")`, and continue from a
+`change_cursor()` taken before the scan. State saved before this feed existed starts with an empty
+one: its existing files are not in it, so rescan once.
+
 ### Maintenance
 
 ```rust
@@ -208,6 +235,7 @@ writes where the store supports them), so only one replica does maintenance at a
 | `oplog` | `false` | Write a JSON-lines log of every S3 call and engine operation under `.bucketkeep/logs/<client>/<session>/`. Never headers, credentials or content. |
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
 | `skip_damaged` | `false` | Step over a journal entry that is present but unreadable (corrupt, fails decryption, wrong client or sequence) instead of retrying it forever. It is recorded in the local state and listed once in `SyncReport::skipped`; that commit's changes are lost. Missing entries are still waited for. |
+| `change_feed_limit` | 10 000 | Entries the change feed keeps for `changes_since`; older ones are dropped and cursors older than the oldest kept fail with `CursorExpired`. |
 | `client_info` | none | `ClientInfo { name, platform, app_version }`. Published to `.bucketkeep/clients/<client>.json` (sealed when encrypted) on the first sync after open, whenever it changes, and on each push that pushed something, with the server time as `last_seen`. `Replica::clients()` lists every client's record; `Replica::forget_client()` removes your own. A failed record write never fails the sync (the next push retries it). Compaction and GC leave these records alone. |
 
 ### Bucket layout
@@ -303,7 +331,8 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `replica.stat` / `list` / `history` | `handle, path / prefix` |
 | `replica.delete` / `rename` / `restore` | `handle, path / from, to / path, rev` |
 | `replica.conflicts` / `resolve` | `handle` / `handle, path, choice: {"keep": rev} \| {"write_b64": …} \| "keep_both"` |
-| `replica.pull` / `push` / `sync` / `pending` | `handle` |
+| `replica.pull` / `push` / `sync` / `pending` | `handle` → the report includes `changes: [{path, kind: added\|modified\|deleted\|moved, from?, rev, previous?, client, hlc, origin: local\|remote}]` |
+| `replica.changes_since` / `change_cursor` | `handle, cursor` → `{changes, cursor}` (fails with `cursor_expired` when the feed no longer reaches `cursor`; `"0"` is the start) / `handle` → `{cursor}` (set `options.change_feed_limit`) |
 | `replica.clients` / `forget_client` | `handle` → `[{id, name, platform, app_version, last_seen_ms}]` / `handle` (set `options.client_info {name, platform?, app_version?}` to publish a record) |
 | `replica.compact` / `gc` | `handle, keep_last?, keep_newer_than_ms?` / `handle, grace_ms` |
 | `replica.export_state` / `close` | `handle` |

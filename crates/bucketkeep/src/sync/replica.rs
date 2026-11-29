@@ -9,6 +9,7 @@ use crate::json::{self, Value};
 use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
 use crate::{Error, Result};
 
+use super::changes::{Change, Cursor, Feed, Origin, Tracker, visible_of};
 use super::clients::ClientInfo;
 use super::conflict::{self, Policy, Resolution};
 use super::envelope::{EncryptionKey, Keys};
@@ -25,6 +26,8 @@ use super::{
 /// Layout version this engine writes and reads.
 pub const LAYOUT_FORMAT: u64 = 1;
 const STATE_FORMAT: u64 = 1;
+/// Changes the feed keeps unless [`ReplicaOptions::change_feed_limit`] says otherwise.
+pub const DEFAULT_CHANGE_FEED_LIMIT: usize = 10_000;
 /// A reused blob older than this is rewritten (half of the shortest GC grace period).
 const BLOB_REFRESH_MS: u64 = super::maintenance::MIN_GC_GRACE_MS / 2;
 
@@ -59,6 +62,10 @@ pub struct ReplicaOptions {
     /// pushed something, stamped with the server time. A failed write never fails the sync; the
     /// next push retries it. `None` writes nothing.
     pub client_info: Option<ClientInfo>,
+    /// How many changes the persistent change feed ([`Replica::changes_since`]) keeps; the
+    /// oldest are dropped past it, and a cursor older than what is kept is refused with
+    /// [`Error::CursorExpired`]. `0` keeps nothing.
+    pub change_feed_limit: usize,
 }
 
 impl Default for ReplicaOptions {
@@ -74,6 +81,7 @@ impl Default for ReplicaOptions {
             mirror: false,
             skip_damaged: false,
             client_info: None,
+            change_feed_limit: DEFAULT_CHANGE_FEED_LIMIT,
         }
     }
 }
@@ -146,6 +154,12 @@ pub struct SyncReport {
     /// (only with [`ReplicaOptions::skip_damaged`]). Each is reported once, by the pull that
     /// skipped it.
     pub skipped: Vec<(ClientId, u64)>,
+    /// Every path whose visible state this pull changed (remote commits, snapshot adoption and
+    /// the settlement of conflicts), ordered by clock, then client, revision and path. A path
+    /// appears once, however many revisions touched it. A path that ends up showing what it
+    /// showed before is not listed. The same changes are appended to the persistent feed
+    /// ([`Replica::changes_since`]).
+    pub changes: Vec<Change>,
 }
 
 /// What reading one journal entry found.
@@ -184,6 +198,8 @@ pub(super) struct Local {
     /// Journal entries stepped over because they were unreadable (see
     /// [`ReplicaOptions::skip_damaged`]).
     pub(super) skipped: BTreeSet<(ClientId, u64)>,
+    /// The persistent change feed (see [`super::changes`]).
+    pub(super) feed: Feed,
 }
 
 impl Default for Local {
@@ -202,6 +218,7 @@ impl Default for Local {
             origin: None,
             rehomed_from: None,
             skipped: BTreeSet::new(),
+            feed: Feed::default(),
         }
     }
 }
@@ -225,6 +242,8 @@ pub struct Replica<T: Transport, S: StateStore> {
     pub(super) batch: Option<super::batch::BatchState>,
     /// The client info last written to the bucket by this session.
     pub(super) client_written: Option<ClientInfo>,
+    /// The batch of revisions being folded, while one is (see [`Replica::begin_batch`]).
+    tracker: Option<Tracker>,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -292,6 +311,7 @@ impl Local {
                     .collect(),
             ),
         ));
+        pairs.push(("feed", self.feed.to_value()));
         let mut out = Value::object(pairs).to_json();
         out.pop(); // the closing brace
         out.push_str(",\"revisions\":[");
@@ -372,6 +392,7 @@ impl Local {
                 .collect::<Result<_>>()?,
             skipped,
             rehomed_from,
+            feed: Feed::from_value(v.get("feed"))?,
             ..Self::default()
         };
         local.set_scalars(v)?;
@@ -416,6 +437,7 @@ impl Local {
                 self.conditional.map_or(Value::Null, Value::from),
             ),
             ("adopted", Value::from(self.adopted)),
+            ("feed_id", Value::from(self.feed.id())),
         ]
     }
 
@@ -450,6 +472,8 @@ impl Local {
         self.cursors = cursors;
         self.conditional = v.get("conditional").and_then(Value::as_bool);
         self.adopted = v.get("adopted").and_then(Value::as_bool).unwrap_or(false);
+        self.feed
+            .set_id(v.get("feed_id").and_then(Value::as_str).unwrap_or_default());
         Ok(())
     }
 }
@@ -541,6 +565,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             persist,
             batch: None,
             client_written: None,
+            tracker: None,
         };
         let found = r.check_format()?;
         r.bind_namespace(found)?;
@@ -558,9 +583,21 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             // must not reuse sequence numbers or revision ids.
             let own = r.client.clone();
             let mut snap = None;
-            r.pull_client_or_snapshot(&own, &mut SyncReport::default(), &mut snap)?;
+            let owned = r.begin_batch();
+            let adopted = r.pull_client_or_snapshot(&own, &mut SyncReport::default(), &mut snap);
+            r.end_batch(owned, Origin::Remote);
+            adopted?;
             r.local.adopted = true;
         }
+        r.local.feed.ensure_id(|| {
+            let seed = format!(
+                "bucketkeep feed\n{}\n{}\n{}",
+                r.client,
+                r.local.namespace.as_deref().unwrap_or_default(),
+                r.s3.clock().now_ms()
+            );
+            sha_hex(seed.as_bytes())[..16].to_string()
+        });
         r.save()?;
         Ok(r)
     }
@@ -976,31 +1013,30 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         } else if chunked {
             self.write_staged_marker(&revisions)?;
         }
+        let owned = self.begin_batch();
         let mut ids = Vec::with_capacity(revisions.len());
         for r in revisions {
             ids.push(r.rev.clone());
+            self.track(&r);
             self.state.insert(r.clone());
             self.local.pending.push(r);
         }
         self.persist.note_stage(ids);
-        if self.batch.is_some() {
-            return Ok(());
+        self.end_batch(owned, Origin::Local);
+        // Inside a batch, the batch saves once at its end; inside a pull, the pull saves once
+        // its changes have reached the feed, so a saved state never holds folded revisions
+        // whose changes are missing from the feed.
+        if owned && self.batch.is_none() {
+            self.save()
+        } else {
+            Ok(())
         }
-        self.save()
-    }
-
-    /// Fold one revision into the state, remembering it for the next incremental save.
-    pub(super) fn fold_revision(&mut self, r: Revision) {
-        if self.state.get(&r.rev).is_none() {
-            self.persist.note_insert(r.rev.clone());
-        }
-        self.state.insert(r);
     }
 
     /// Fold a pulled commit into the state.
     fn fold_commit(&mut self, commit: &Commit) {
         for r in &commit.revisions {
-            self.fold_revision(r.clone());
+            self.fold(r.clone());
         }
     }
 
@@ -1282,6 +1318,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
+    /// Stage the writes that settle one conflict (a merge revision, conflict copies). Every
+    /// settlement goes through here and then through `stage`, so its effect on what paths show
+    /// reaches the change tracker once: as part of the pull's batch when a pull settles it
+    /// (`Origin::Remote`), or as its own `Origin::Local` batch when the app resolves it.
     fn apply_resolution(&mut self, res: &Resolution) -> Result<()> {
         let mut out = Vec::new();
         for (loser, copy_path) in &res.copies {
@@ -1542,7 +1582,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             {
                 self.local.next_rev = self.local.next_rev.max(n.saturating_add(1));
             }
-            self.fold_revision(r.clone());
+            self.fold(r.clone());
         }
         for (c, &seq) in &s.cursors {
             let cur = self.local.cursors.entry(c.clone()).or_insert(0);
@@ -1590,14 +1630,95 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// writes are staged for the next push).
     pub fn pull(&mut self) -> Result<SyncReport> {
         let mut report = SyncReport::default();
-        let mut snap = None;
-        for c in self.journal_clients()? {
-            self.pull_client_or_snapshot(&c, &mut report, &mut snap)?;
-        }
-        self.local.adopted = true;
-        self.settle(&mut report)?;
+        let owned = self.begin_batch();
+        let pulled = self.pull_all(&mut report);
+        // Whatever was folded before a failure is in memory and will be saved by the next save,
+        // so its changes go to the feed now.
+        report.changes = self.end_batch(owned, Origin::Remote);
+        pulled?;
         self.save()?;
         Ok(report)
+    }
+
+    fn pull_all(&mut self, report: &mut SyncReport) -> Result<()> {
+        let mut snap = None;
+        for c in self.journal_clients()? {
+            self.pull_client_or_snapshot(&c, report, &mut snap)?;
+        }
+        self.local.adopted = true;
+        self.settle(report)
+    }
+
+    /// Start collecting the visible changes of the revisions folded from now on. Returns whether
+    /// this call started the batch (and so must end it); a nested call joins the open one, which
+    /// is how a pull's settling writes are reported with the pull.
+    pub(super) fn begin_batch(&mut self) -> bool {
+        let start = self.tracker.is_none();
+        if start {
+            self.tracker = Some(Tracker::default());
+        }
+        start
+    }
+
+    /// End the batch `owned` started: the changes it made go to the feed and are returned.
+    pub(super) fn end_batch(&mut self, owned: bool, origin: Origin) -> Vec<Change> {
+        let Some(tracker) = self.tracker.take_if(|_| owned) else {
+            return Vec::new();
+        };
+        let changes = tracker.finish(&self.state, self.opts.prefer_edit, origin);
+        let trimmed = self
+            .local
+            .feed
+            .append(changes.clone(), self.opts.change_feed_limit);
+        self.persist.note_feed(changes.clone(), trimmed);
+        changes
+    }
+
+    /// Note for the open batch what the paths `r` touches show before it is folded in.
+    fn track(&mut self, r: &Revision) {
+        if let Some(tracker) = self.tracker.as_mut() {
+            let (state, prefer_edit) = (&self.state, self.opts.prefer_edit);
+            // A parent normally sits at the same path; if not, removing its head changes that
+            // path too.
+            let parents = r
+                .parents
+                .iter()
+                .filter_map(|p| state.get(p))
+                .map(|p| &p.path);
+            for path in std::iter::once(&r.path).chain(parents) {
+                tracker.touch(path, || visible_of(state, path, prefer_edit));
+            }
+        }
+    }
+
+    /// Fold one revision into the state, noting for the open batch what its path showed before
+    /// and for the next incremental save that it arrived.
+    fn fold(&mut self, r: Revision) {
+        if self.state.get(&r.rev).is_some() {
+            return;
+        }
+        self.track(&r);
+        self.persist.note_insert(r.rev.clone());
+        self.state.insert(r);
+    }
+
+    /// Changes recorded after `cursor`, oldest first, and the cursor to store once they are
+    /// applied. The feed is saved with the rest of the local state, so a crash between a sync
+    /// and applying its changes loses none: ask again from the stored cursor. Reading from the
+    /// cursor just returned gives nothing until the replica changes again.
+    ///
+    /// Fails with [`Error::CursorExpired`] when the feed no longer reaches back to `cursor`
+    /// (it was trimmed to [`ReplicaOptions::change_feed_limit`], or belongs to other state):
+    /// rescan with [`Replica::list`] and continue from [`Replica::change_cursor`] taken before
+    /// the scan.
+    pub fn changes_since(&self, cursor: &Cursor) -> Result<(Vec<Change>, Cursor)> {
+        self.local.feed.since(cursor)
+    }
+
+    /// The cursor after every change recorded so far: what to store when starting from a full
+    /// listing.
+    pub fn change_cursor(&self) -> Cursor {
+        self.local.feed.head()
     }
 
     fn freeze(&mut self) -> Result<()> {

@@ -4,7 +4,7 @@
 //! generation. An *incremental* save appends one small record holding what changed since the
 //! last save: the small fields in full (clock, counters, cursors, outbox, flags) and an ordered
 //! list of changes to the large collections (revisions folded in, revisions staged, staged
-//! revisions frozen into a commit, skipped entries, mirror entries). Opening replays the
+//! revisions frozen into a commit, skipped entries, mirror entries, change feed entries). Opening replays the
 //! records over the blob. A record carries the generation of the blob it follows, so records
 //! left behind by a crash between a whole save and the store's cleanup are ignored.
 //!
@@ -15,6 +15,7 @@
 use crate::json::{self, Value};
 use crate::{Error, Result};
 
+use super::changes::Change;
 use super::replica::Local;
 use super::{ClientId, LogicalPath, RevId, Revision, State, StateStore};
 
@@ -38,6 +39,8 @@ pub(super) enum Op {
     MirrorSet(LogicalPath, RevId),
     /// A path's mirror was removed.
     MirrorDel(LogicalPath),
+    /// Changes appended to the change feed, then the `usize` oldest entries dropped.
+    Feed(Vec<Change>, usize),
 }
 
 /// Bookkeeping for saving a replica's local state.
@@ -115,6 +118,12 @@ impl Persist {
     pub(super) fn note_mirror_del(&mut self, path: LogicalPath) {
         if self.incremental {
             self.ops.push(Op::MirrorDel(path));
+        }
+    }
+
+    pub(super) fn note_feed(&mut self, changes: Vec<Change>, trimmed: usize) {
+        if self.incremental && !changes.is_empty() {
+            self.ops.push(Op::Feed(changes, trimmed));
         }
     }
 
@@ -236,6 +245,21 @@ fn apply_delta(local: &mut Local, state: &mut State, generation: u64, text: &str
                     .ok_or_else(|| bad("mirror_del"))?;
                 local.mirrored.remove(&LogicalPath::new(p)?);
             }
+            Some("feed") => {
+                let changes = op
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| bad("feed"))?
+                    .iter()
+                    .map(Change::from_value)
+                    .collect::<Result<Vec<_>>>()?;
+                let trimmed = op
+                    .get("trimmed")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| bad("feed"))?;
+                local.feed.replay(changes, trimmed);
+            }
             _ => return Err(bad("unknown operation")),
         }
     }
@@ -287,6 +311,17 @@ impl<T: crate::http::Transport, S: StateStore> super::Replica<T, S> {
                         ("op", Value::from("mirror_set")),
                         ("path", Value::from(p.as_str())),
                         ("rev", Value::from(r.as_str())),
+                    ])
+                    .to_json(),
+                ),
+                Op::Feed(changes, trimmed) => out.push_str(
+                    &Value::object([
+                        ("op", Value::from("feed")),
+                        (
+                            "changes",
+                            Value::Array(changes.iter().map(Change::to_value).collect()),
+                        ),
+                        ("trimmed", Value::from(*trimmed as u64)),
                     ])
                     .to_json(),
                 ),

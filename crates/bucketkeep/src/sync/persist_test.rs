@@ -565,6 +565,237 @@ fn rewrites_nothing_whole_when_reopened_replica_pulls_one_commit() {
     );
 }
 
+fn feed_ops_in(store: &CountingStore) -> usize {
+    store
+        .inner()
+        .log
+        .iter()
+        .map(|r| {
+            String::from_utf8_lossy(r)
+                .matches("\"op\":\"feed\"")
+                .count()
+        })
+        .sum()
+}
+
+#[test]
+fn keeps_the_feed_when_state_is_appended_and_reopened() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open(&net, "a", store.clone());
+    let start = a.change_cursor();
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.put("two", b"2", PutOptions::default()).unwrap();
+    a.delete("one").unwrap();
+    let (before, head) = a.changes_since(&start).unwrap();
+    drop(a);
+    // Act
+    let a = open(&net, "a", store.deep_copy());
+    // Assert
+    assert_eq!(
+        store.inner().saves,
+        1,
+        "the feed was appended, not saved whole"
+    );
+    assert_eq!(feed_ops_in(&store), 3);
+    assert_eq!(before.len(), 3);
+    assert_eq!(a.changes_since(&start).unwrap(), (before, head.clone()));
+    assert_eq!(a.change_cursor(), head);
+}
+
+#[test]
+fn keeps_the_feed_when_a_whole_save_folds_the_log() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open(&net, "a", store.clone());
+    let start = a.change_cursor();
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.put("two", b"2", PutOptions::default()).unwrap();
+    let (before, head) = a.changes_since(&start).unwrap();
+    a.persist.force_full = true;
+    a.put("three", b"3", PutOptions::default()).unwrap();
+    drop(a);
+    // Act
+    let a = open(&net, "a", store.deep_copy());
+    // Assert
+    assert_eq!(store.inner().saves, 2);
+    let (all, _) = a.changes_since(&start).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all.get(..2), Some(before.as_slice()));
+    assert_ne!(a.change_cursor(), head);
+}
+
+#[test]
+fn drops_only_the_last_record_when_the_log_has_a_torn_tail() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open(&net, "a", store.clone());
+    let start = a.change_cursor();
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.put("two", b"2", PutOptions::default()).unwrap();
+    a.put("three", b"3", PutOptions::default()).unwrap();
+    drop(a);
+    let torn = store.deep_copy();
+    torn.inner().log.pop();
+    // Act
+    let a = open(&net, "a", torn);
+    // Assert
+    let (changes, _) = a.changes_since(&start).unwrap();
+    let paths: Vec<String> = changes.iter().map(|c| c.path.to_string()).collect();
+    assert_eq!(paths, ["one", "two"]);
+    assert!(
+        a.stat("three").is_none(),
+        "the revision went with its feed entry"
+    );
+    assert_eq!(a.pending(), 2);
+}
+
+#[test]
+fn trims_the_feed_the_same_way_when_it_is_replayed_under_another_limit() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let limited = ReplicaOptions {
+        change_feed_limit: 3,
+        ..ReplicaOptions::default()
+    };
+    let mut a = open_with(&net, "a", limited, store.clone());
+    let start = a.change_cursor();
+    for p in ["a", "b", "c", "d", "e"] {
+        a.put(p, b"x", PutOptions::default()).unwrap();
+    }
+    let head = a.change_cursor();
+    let id = head.as_str().split('.').next().unwrap().to_string();
+    drop(a);
+    // Act
+    let roomy = ReplicaOptions {
+        change_feed_limit: 100,
+        ..ReplicaOptions::default()
+    };
+    let a = open_with(&net, "a", roomy, store.deep_copy());
+    // Assert
+    assert_eq!(store.inner().saves, 1);
+    let edge = crate::sync::Cursor::parse(&format!("{id}.2")).unwrap();
+    let past = crate::sync::Cursor::parse(&format!("{id}.1")).unwrap();
+    assert_eq!(a.changes_since(&edge).unwrap().0.len(), 3);
+    assert!(matches!(
+        a.changes_since(&past),
+        Err(crate::Error::CursorExpired)
+    ));
+    assert_eq!(a.change_cursor(), head);
+    assert!(matches!(
+        a.changes_since(&start),
+        Err(crate::Error::CursorExpired)
+    ));
+}
+
+#[test]
+fn feeds_every_staged_change_with_one_save_when_put_many_runs() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open(&net, "a", store.clone());
+    let start = a.change_cursor();
+    store.reset_counts();
+    // Act
+    a.put_many(&many(200)).unwrap();
+    // Assert
+    assert_eq!(store.writes(), 1);
+    assert_eq!(
+        feed_ops_in(&store),
+        1,
+        "one feed append for the whole batch"
+    );
+    let (changes, _) = a.changes_since(&start).unwrap();
+    assert_eq!(changes.len(), 200);
+    assert!(changes.iter().all(
+        |c| c.origin == crate::sync::Origin::Local && c.kind == crate::sync::ChangeKind::Added
+    ));
+    drop(a);
+    let reopened = open(&net, "a", store.deep_copy());
+    assert_eq!(reopened.changes_since(&start).unwrap().0, changes);
+}
+
+#[test]
+fn feeds_staged_changes_when_a_batch_fails_midway() {
+    // Arrange
+    let net = net();
+    let store = CountingStore::with_log();
+    let mut a = open(&net, "a", store.clone());
+    let start = a.change_cursor();
+    // Act
+    let out = a.batch(|b| {
+        b.put("kept", b"1", PutOptions::default())?;
+        b.put("../bad", b"2", PutOptions::default())
+    });
+    // Assert
+    assert!(out.is_err());
+    let (changes, _) = a.changes_since(&start).unwrap();
+    assert_eq!(changes.len(), 1);
+    drop(a);
+    let reopened = open(&net, "a", store.deep_copy());
+    assert_eq!(reopened.changes_since(&start).unwrap().0, changes);
+}
+
+#[test]
+fn resumes_without_gaps_or_duplicates_when_appended_state_is_reopened_after_a_crash() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a", CountingStore::without_log());
+    let store = CountingStore::with_log();
+    let mut b = open(&net, "b", store.clone());
+    let stored = b.change_cursor();
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    drop(b);
+    // The app died before applying "one"; the pull's record survived.
+    let mut b = open(&net, "b", store.deep_copy());
+    let (first, cursor) = b.changes_since(&stored).unwrap();
+    // Act
+    a.put("two", b"2", PutOptions::default()).unwrap();
+    a.delete("one").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let (second, _) = b.changes_since(&cursor).unwrap();
+    let (replay, _) = b.changes_since(&stored).unwrap();
+    // Assert
+    assert_eq!(store.inner().saves, 1, "every save was an append");
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 2);
+    let all: Vec<_> = first.into_iter().chain(second).collect();
+    assert_eq!(replay, all);
+}
+
+#[test]
+fn reports_each_change_once_when_the_pull_record_is_lost_to_a_torn_tail() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a", CountingStore::without_log());
+    let store = CountingStore::with_log();
+    let mut b = open(&net, "b", store.clone());
+    let cursor = b.change_cursor();
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    drop(b);
+    let torn = store.deep_copy();
+    torn.inner().log.pop();
+    // Act
+    let mut b = open(&net, "b", torn);
+    b.sync().unwrap();
+    // Assert
+    let (changes, _) = b.changes_since(&cursor).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes.first().map(|c| c.path.to_string()).as_deref(),
+        Some("one")
+    );
+}
+
 #[test]
 #[ignore = "heavy: one million paths; run with --ignored --release"]
 fn rewrites_state_at_most_once_when_a_million_path_replica_pulls_one_commit() {

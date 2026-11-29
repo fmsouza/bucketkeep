@@ -3,7 +3,7 @@
 use crate::Result;
 use crate::http::Transport;
 
-use super::{LogicalPath, PutOptions, Replica, RevId, StateStore};
+use super::{LogicalPath, Origin, PutOptions, Replica, RevId, StateStore};
 
 /// What a running batch has deferred.
 #[derive(Debug, Default)]
@@ -64,8 +64,11 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// deferring its saves until the next batch.
     pub fn batch<R>(&mut self, f: impl FnOnce(&mut Batch<'_, T, S>) -> Result<R>) -> Result<R> {
         self.batch = Some(BatchState::default());
+        // One feed append for the whole batch, not one per staged call.
+        let owned = self.begin_batch();
         let out = f(&mut Batch { replica: self });
-        let flushed = self.end_batch();
+        self.end_batch(owned, Origin::Local);
+        let flushed = self.flush_batch();
         match out {
             Ok(v) => flushed.map(|()| v),
             Err(e) => Err(e),
@@ -73,7 +76,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     /// Stop deferring saves: write the staged marker if a staged revision needs it, then save.
-    pub(super) fn end_batch(&mut self) -> Result<()> {
+    pub(super) fn flush_batch(&mut self) -> Result<()> {
         let done = self.batch.take().unwrap_or_default();
         let marked = if done.chunks_dirty {
             self.write_staged_marker(&[])

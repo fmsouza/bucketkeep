@@ -147,6 +147,9 @@ pub enum Error {
     Conflict(String),
     /// A local filesystem operation failed.
     Io(String),
+    /// The change feed cannot continue from a cursor: it was trimmed past it, or the cursor
+    /// belongs to other state. The caller rescans and takes a new cursor.
+    CursorExpired,
 }
 
 impl Error {
@@ -232,6 +235,9 @@ impl fmt::Display for Error {
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Conflict(why) => write!(f, "conflict: {why}"),
             Self::Io(why) => write!(f, "local filesystem: {why}"),
+            Self::CursorExpired => f.write_str(
+                "the change feed no longer reaches back to that cursor; rescan and take a new one",
+            ),
         }
     }
 }

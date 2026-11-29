@@ -31,6 +31,7 @@ use crate::s3::{GetObject, PutObject};
 use crate::{Error, Result};
 
 use super::batch::BatchState;
+use super::changes::Origin;
 use super::fold::{equivalent, lww_order};
 use super::ids::IMPORTED_REV_BASE;
 use super::{
@@ -526,7 +527,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         };
         // The claim may be old by now: push and pull can take a while.
         self.renew_import(key, marker, &mut run)?;
-        self.batch = Some(BatchState::default());
+        self.start_import_batch();
         let looped = self.import_loop(key, marker, cap_ms, entries, &mut run);
         // Whatever the loop did is saved and pushed, so a failure loses no work.
         let flushed = self.flush_import(&mut run);
@@ -579,7 +580,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
             if run.staged >= MAX_REVISIONS_PER_COMMIT || run.inline_bytes >= FLUSH_INLINE_BYTES {
                 self.flush_import(run)?;
-                self.batch = Some(BatchState::default());
+                self.start_import_batch();
                 self.renew_import(key, marker, run)?;
             } else if self.now_ms().saturating_sub(run.last_renewed_ms) >= IMPORT_LEASE_MS / 4 {
                 self.renew_import(key, marker, run)?;
@@ -588,13 +589,21 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(())
     }
 
+    /// Defer saves and collect the feed changes of the entries staged from now on.
+    fn start_import_batch(&mut self) {
+        self.batch = Some(BatchState::default());
+        self.begin_batch();
+    }
+
     /// Save what is staged and push it as commits, ending the batch the loop runs in.
     fn flush_import(&mut self, run: &mut Run) -> Result<()> {
         if run.max_hlc > Hlc::ZERO {
             let now = self.now_ms();
             self.local.hlc = self.local.hlc.observe(run.max_hlc, now);
         }
-        self.end_batch()?;
+        // One feed append for the commit's worth of entries, saved with the rest of the state.
+        self.end_batch(true, Origin::Local);
+        self.flush_batch()?;
         run.commits += self.write_pending()?;
         run.staged = 0;
         run.inline_bytes = 0;

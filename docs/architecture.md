@@ -53,7 +53,7 @@ holds one blob and, optionally, an append-only log after it (`StateStore::append
   proportional to what changed.
 - **Append**: one record with the small fields in full (clock, counters, cursors, outbox, flags)
   and an ordered list of changes to the large collections: revisions folded in, staged,
-  frozen into a commit, skipped, mirrored. A save with nothing new writes nothing.
+  frozen into a commit, skipped, mirrored, and change feed entries. A save with nothing new writes nothing.
 
 Opening replays the log over the blob. Each record names the generation of the blob it follows,
 so records a crash left behind a newer whole save are ignored. `FileStateStore` keeps the log in
@@ -86,3 +86,25 @@ opens by reading the whole blob (as JSON text, then a parsed tree, then the stat
 are freed before the engine starts). Whole saves serialise the state one revision at a time but
 still build the full text. Listing, `stat` under a manual policy and conflict scans walk every
 path. Compaction with a retention policy is what shrinks it.
+
+## Change reporting
+
+A pull folds revisions through `Replica::fold`, which notes, the first time a batch touches a path,
+what that path showed (its winning non-deleted head). When the batch ends (after conflict
+settlement, so copies and merges are part of it) only the touched paths are compared with what
+they show now: the work is proportional to the changed paths. A path that shows the same
+thing as before is dropped; a rename's delete is folded into the destination's `Moved`; the
+rest is sorted by (hlc, client, rev, path), so every replica lists the same changes the same way.
+Settlement writes reach the tracker through `apply_resolution`, the one place that stages them.
+
+The result goes two places: `SyncReport::changes` and the feed in the local state
+(`sync/changes.rs`). The feed is local rather than derived from the journals because compaction
+prunes journals, a journal cannot say what a path showed before, and local edits and settling
+writes are not in a remote journal in the form the app saw them. It is saved with the rest of the
+local state: whole in the blob, and as one `feed` operation (the new entries and how many old ones
+the limit dropped) in the same appended record as the revisions they describe, so it is exactly as
+durable as the folded state and costs O(change) per save. A pull's saves wait for the pull's one
+save, after its changes reached the feed; `Replica::batch` and `put_many` report all their changes
+as one `Origin::Local` append. It keeps the newest
+`change_feed_limit` entries; `Cursor` is `<feed id>.<entry number>`, where the feed id changes
+when the state is recreated, so a cursor from lost state is refused instead of silently skipping.
