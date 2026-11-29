@@ -973,7 +973,13 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             self.local.pending.push(r);
         }
         self.end_batch(owned, Origin::Local);
-        self.save()
+        if owned {
+            self.save()
+        } else {
+            // Inside a pull: the pull saves once its batch has reached the feed, so a saved
+            // state never holds folded revisions whose changes are missing from the feed.
+            Ok(())
+        }
     }
 
     fn upload_blob(&mut self, hash: &str, data: &[u8]) -> Result<()> {

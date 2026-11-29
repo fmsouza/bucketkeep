@@ -25,6 +25,39 @@ fn row(path: &str, kind: &str) -> (String, String) {
     (path.to_string(), kind.to_string())
 }
 
+/// Keeps every blob the replica saves.
+#[derive(Clone, Default)]
+struct RecordingStore {
+    inner: MemoryStateStore,
+    saves: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl StateStore for RecordingStore {
+    fn load(&mut self) -> crate::Result<Option<Vec<u8>>> {
+        self.inner.load()
+    }
+
+    fn save(&mut self, bytes: &[u8]) -> crate::Result<()> {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        self.saves.lock().unwrap().push(text);
+        self.inner.save(bytes)
+    }
+}
+
+/// Paths of the entries of `state[key]` (revisions or feed entries).
+fn paths_in(state: &Value, key: &str) -> Vec<String> {
+    let items = match key {
+        "feed" => state.get("feed").and_then(|f| f.get("entries")),
+        _ => state.get(key),
+    };
+    items
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|i| i.get("path").and_then(Value::as_str).unwrap().to_string())
+        .collect()
+}
+
 /// Writes `count` files `f/<n>` into the bucket as client `bulk` without going through a
 /// replica (a replica saves its whole state on every write).
 fn load_bulk(net: &Net, count: u64) {
@@ -255,6 +288,41 @@ fn reports_conflict_copy_once_when_keep_both_settles_a_conflict() {
     assert_eq!(seen[0].1, "added");
     assert!(seen[0].0.starts_with("p (conflict a "));
     assert_eq!(seen[1], row("p.txt", "modified"));
+}
+
+#[test]
+fn never_saves_folded_revisions_without_their_changes_when_a_pull_settles_a_conflict() {
+    // Arrange
+    let net = net();
+    let keep_both = || with_policy(Policy::KeepBoth);
+    let mut a = open_with(&net, "a", keep_both(), MemoryStateStore::new());
+    let store = RecordingStore::default();
+    let mut b =
+        Replica::open(s3(&net, "b", net.clock.clone()), keep_both(), store.clone()).unwrap();
+    a.put("p.txt", b"base", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    net.clock.advance(1_000);
+    a.put("p.txt", b"from a", PutOptions::default()).unwrap();
+    net.clock.advance(1_000);
+    b.put("p.txt", b"from b", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    store.saves.lock().unwrap().clear();
+    // Act
+    b.sync().unwrap();
+    // Assert
+    let saves = store.saves.lock().unwrap().clone();
+    assert!(!saves.is_empty());
+    for blob in saves {
+        let state = json::parse(&blob).unwrap();
+        let copies = |key| {
+            paths_in(&state, key)
+                .into_iter()
+                .filter(|p| p.starts_with("p (conflict"))
+                .count()
+        };
+        assert_eq!(copies("revisions"), copies("feed"), "{blob}");
+    }
 }
 
 #[test]

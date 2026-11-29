@@ -184,10 +184,15 @@ impl Tracker {
         let mut changes = Vec::new();
         let mut renamed_from = Vec::new();
         for (path, before) in self.before {
-            let Some(head) = state.current_with(&path, prefer_edit) else {
-                continue;
+            let (head, after) = match state.current_with(&path, prefer_edit) {
+                Some(h) => (h, (h.kind != Kind::Tombstone).then(|| Visible::of(h))),
+                // Every head was superseded by a revision at another path: the path is gone,
+                // and the revision it showed is the one that vanished.
+                None => match before.as_ref().and_then(|b| state.get(&b.rev)) {
+                    Some(h) => (h, None),
+                    None => continue,
+                },
             };
-            let after = (head.kind != Kind::Tombstone).then(|| Visible::of(head));
             let kind = match (&before, &after) {
                 (None, None) => continue,
                 (Some(_), None) => ChangeKind::Deleted,

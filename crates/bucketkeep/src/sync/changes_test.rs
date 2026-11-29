@@ -116,6 +116,25 @@ fn folds_the_source_delete_into_a_move_when_the_destination_names_it() {
 }
 
 #[test]
+fn reports_a_delete_when_a_revision_at_another_path_supersedes_the_only_head() {
+    // Arrange
+    let mut state = State::default();
+    let x = file("c1", 1, "x", b"1", &[]);
+    state.insert(x.clone());
+    let y = file("c1", 2, "y", b"2", &[&x]);
+    let mut tracker = Tracker::default();
+    for path in [&y.path, &x.path] {
+        tracker.touch(path, || visible_of(&state, path, true));
+    }
+    state.insert(y);
+    // Act
+    let changes = tracker.finish(&state, true, Origin::Remote);
+    // Assert
+    assert_eq!(kinds(&changes), [("x", "deleted"), ("y", "added")]);
+    assert_eq!(changes[0].previous.as_ref(), Some(&x.rev));
+}
+
+#[test]
 fn orders_by_clock_then_client_when_changes_share_a_batch() {
     // Arrange
     let mut state = State::default();

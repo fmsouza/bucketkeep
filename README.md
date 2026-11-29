@@ -165,7 +165,8 @@ the app's own `put`/`delete`/`rename`/`restore`/`resolve` as `Origin::Local` (`R
 pull brought, including the copies and merges that settle a conflict). It keeps the newest
 `change_feed_limit` entries (10 000); a cursor older than that, or from other state (the state
 was lost), fails with `Error::CursorExpired`: rescan with `list("")`, and continue from a
-`change_cursor()` taken before the scan.
+`change_cursor()` taken before the scan. State saved before this feed existed starts with an empty
+one: its existing files are not in it, so rescan once.
 
 ### Maintenance
 
