@@ -460,16 +460,16 @@ fn keeps_skipped_entries_when_state_is_appended_and_reopened() {
         ".bucketkeep/journal/a/0000000000000002.json",
         b"{ not json".to_vec(),
     );
-    let skipping = ReplicaOptions {
+    let skipping = || ReplicaOptions {
         skip_damaged: true,
         ..ReplicaOptions::default()
     };
     let store = CountingStore::with_log();
-    let mut b = open_with(&net, "b", skipping.clone(), store.clone());
+    let mut b = open_with(&net, "b", skipping(), store.clone());
     // Act
     let first = b.sync().unwrap();
     drop(b);
-    let mut again = open_with(&net, "b", skipping, store.deep_copy());
+    let mut again = open_with(&net, "b", skipping(), store.deep_copy());
     let second = again.sync().unwrap();
     // Assert
     assert_eq!(first.skipped.len(), 1, "{first:?}");

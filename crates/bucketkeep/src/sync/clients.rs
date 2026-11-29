@@ -6,7 +6,7 @@
 
 use crate::http::Transport;
 use crate::json::{self, Value};
-use crate::{Error, Result};
+use crate::{Error, Phase, Result};
 
 use super::{ClientId, Replica, StateStore};
 
@@ -88,6 +88,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Every client's published record (including this replica's own), in client id order.
     /// A record that cannot be opened or parsed is left out.
     pub fn clients(&mut self) -> Result<Vec<ClientRecord>> {
+        self.operation("clients", "", Phase::Request, Self::clients_inner)
+    }
+
+    fn clients_inner(&mut self) -> Result<Vec<ClientRecord>> {
         let prefix = self.key("clients/");
         let mut out = Vec::new();
         for o in self.s3.list_all(&prefix, None)? {
@@ -114,6 +118,15 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Remove this replica's own record. A later push writes it again while
     /// [`ReplicaOptions::client_info`](super::ReplicaOptions) is set.
     pub fn forget_client(&mut self) -> Result<()> {
+        self.operation(
+            "forget_client",
+            "",
+            Phase::Request,
+            Self::forget_client_inner,
+        )
+    }
+
+    fn forget_client_inner(&mut self) -> Result<()> {
         let key = self.client_key(&self.client.clone());
         self.s3.delete_object(&key, None)?;
         self.client_written = None;

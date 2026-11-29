@@ -1191,3 +1191,6 @@ fn probes_conditional_writes_again_when_state_moves_to_another_bucket() {
 #[allow(clippy::duplicate_mod, reason = "one suite, run against each server")]
 #[path = "replica_changes_test.rs"]
 mod changes;
+
+#[path = "replica_resolver_test.rs"]
+mod resolving;

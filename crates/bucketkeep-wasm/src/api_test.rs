@@ -359,6 +359,74 @@ fn settles_conflict_when_manual_choice_is_sent() {
 }
 
 #[test]
+fn deletes_when_routed_policy_prefers_delete_and_reports_the_decision() {
+    // Arrange
+    let (mut api, _) = api();
+    let routed = r#","options":{"resolvers":{"routes":[{"glob":"photos/*/deleted","resolver":"prefer_delete"}],"fallback":"lww"}}"#;
+    let a = open(&mut api, "a", routed);
+    let b = open(&mut api, "b", routed);
+    let step = |api: &mut Api, op: &str, args: String| ok(&call(api, op, &args)).clone();
+    step(
+        &mut api,
+        "replica.put",
+        format!(
+            r#"{{"handle":{a},"path":"photos/p1/deleted","data_b64":"{}"}}"#,
+            base64::encode(b"1")
+        ),
+    );
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{a}}}"#));
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{b}}}"#));
+    step(
+        &mut api,
+        "replica.delete",
+        format!(r#"{{"handle":{b},"path":"photos/p1/deleted"}}"#),
+    );
+    step(
+        &mut api,
+        "replica.put",
+        format!(
+            r#"{{"handle":{a},"path":"photos/p1/deleted","data_b64":"{}"}}"#,
+            base64::encode(b"2")
+        ),
+    );
+    // Act
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{b}}}"#));
+    let report = step(&mut api, "replica.sync", format!(r#"{{"handle":{a}}}"#));
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{b}}}"#));
+    let listing = step(
+        &mut api,
+        "replica.list",
+        format!(r#"{{"handle":{a},"prefix":"photos"}}"#),
+    );
+    // Assert
+    let settled = report.get("settled").and_then(Value::as_array).unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(
+        settled[0].get("path").and_then(Value::as_str),
+        Some("photos/p1/deleted")
+    );
+    assert_eq!(
+        settled[0].get("decision").and_then(Value::as_str),
+        Some("delete")
+    );
+    assert!(listing.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn refuses_options_when_resolver_name_is_unknown() {
+    // Arrange
+    let (mut api, _) = api();
+    let args = format!(
+        r#"{{"config":{},"options":{{"resolvers":{{"fallback":"merge_everything"}}}}}}"#,
+        config("a")
+    );
+    // Act
+    let v = call(&mut api, "replica.open", &args);
+    // Assert
+    assert_eq!(err_kind(&v), "invalid_input");
+}
+
+#[test]
 fn hides_secret_when_open_fails() {
     // Arrange
     let (mut api, _) = api();
@@ -408,6 +476,55 @@ fn round_trips_http_messages_when_host_bridge_encodes_them() {
     assert_eq!(
         typed.unwrap_err().transport_kind(),
         Some(bucketkeep::TransportKind::TimedOut)
+    );
+}
+
+/// A host whose transport reports that the app abandoned the request.
+struct CancellingHost {
+    clock: Arc<FixedClock>,
+}
+
+struct Abandons;
+
+impl Transport for Abandons {
+    fn send(
+        &mut self,
+        _req: &bucketkeep::http::HttpRequest,
+    ) -> bucketkeep::Result<bucketkeep::http::HttpResponse> {
+        Err(bucketkeep::Error::transport(
+            bucketkeep::TransportKind::Cancelled,
+            "the app abandoned the request",
+        ))
+    }
+}
+
+impl Host for CancellingHost {
+    fn transport(&self) -> Box<dyn Transport> {
+        Box::new(Abandons)
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+}
+
+#[test]
+fn reports_cancelled_when_the_host_abandons_a_request() {
+    // Arrange
+    let clock = Arc::new(FixedClock::new(T0));
+    let mut api = Api::new(Box::new(CancellingHost { clock }));
+    // Act
+    let v = call(
+        &mut api,
+        "replica.open",
+        &format!(r#"{{"config":{}}}"#, config("a")),
+    );
+    // Assert
+    assert_eq!(err_kind(&v), "cancelled");
+    let error = v.get("error").unwrap();
+    assert_eq!(
+        error.get("transport_kind").and_then(Value::as_str),
+        Some("cancelled")
     );
 }
 

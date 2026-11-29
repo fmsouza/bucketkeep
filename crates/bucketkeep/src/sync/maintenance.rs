@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::http::Transport;
 use crate::json;
 use crate::s3::PutObject;
-use crate::{Error, Result, TransportKind};
+use crate::{Error, Phase, Result, TransportKind};
 
 use super::lease::Lease;
 use super::record::is_hash;
@@ -69,6 +69,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Take the advisory lease `name` (lowercase letters, digits and `-`) for `ttl_ms`.
     /// Fails with [`Error::Conflict`] while another replica holds it.
     pub fn acquire_lease(&mut self, name: &str, ttl_ms: u64) -> Result<Lease> {
+        self.operation("acquire_lease", name, Phase::Request, |r| {
+            r.acquire_lease_inner(name, ttl_ms)
+        })
+    }
+
+    fn acquire_lease_inner(&mut self, name: &str, ttl_ms: u64) -> Result<Lease> {
         if !valid_lease_name(name) {
             return Err(Error::invalid("lease name", "use 1-64 of a-z, 0-9 and -"));
         }
@@ -80,13 +86,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Give a lease back.
     pub fn release_lease(&mut self, lease: Lease) -> Result<()> {
-        lease.release(&mut self.s3)
+        self.operation("release_lease", "", Phase::Request, |r| {
+            lease.release(&mut r.s3)
+        })
     }
 
     fn with_lease<R>(&mut self, f: impl FnOnce(&mut Self, &mut Lease) -> Result<R>) -> Result<R> {
-        let mut lease = self.acquire_lease("compact", LEASE_TTL_MS)?;
+        let mut lease = self.acquire_lease_inner("compact", LEASE_TTL_MS)?;
         let out = f(self, &mut lease);
-        let released = lease.release(&mut self.s3);
+        // Whatever happened, give the lease back: a cancelled run must not hold others off.
+        let released = self.uncancellable(|r| lease.release(&mut r.s3));
         let value = out?;
         released?;
         Ok(value)
@@ -118,8 +127,13 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     fn read_snapshot(&mut self, key: &str) -> Result<Option<Snapshot>> {
+        self.say("pull", key, Phase::PullJournal, 0, None);
         let body = match self.get_body(key) {
-            Ok(Some(b)) => b,
+            Ok(Some(b)) => {
+                let n = b.len() as u64;
+                self.say("pull", key, Phase::PullJournal, n, Some(n));
+                b
+            }
             Ok(None) | Err(Error::Crypto(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
@@ -142,11 +156,13 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// the journal entries the previous snapshot covered (each client's newest entry stays) and
     /// all but the newest two snapshots. Runs under the `compact` lease.
     pub fn compact(&mut self, opts: &CompactOptions) -> Result<CompactReport> {
-        self.with_lease(|r, lease| r.compact_held(opts, lease))
+        self.operation("compact", "", Phase::Compact, |r| {
+            r.with_lease(|r, lease| r.compact_held(opts, lease))
+        })
     }
 
     fn compact_held(&mut self, opts: &CompactOptions, lease: &mut Lease) -> Result<CompactReport> {
-        let synced = self.sync()?;
+        let synced = self.sync_inner()?;
         if !synced.gaps.is_empty() || self.pending() > 0 {
             return Err(Error::Conflict(
                 "the journal has gaps or unpushed changes; not compacting".into(),
@@ -173,7 +189,11 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             self.client.clone(),
         );
         let snapshot_key = self.key(&format!("snapshots/{}-{}.json", hlc.encode(), self.client));
-        self.put_body(&snapshot_key, snap.to_json().as_bytes(), "application/json")?;
+        let text = snap.to_json();
+        let size = text.len() as u64;
+        self.say("compact", &snapshot_key, Phase::Compact, 0, Some(size));
+        self.put_body(&snapshot_key, text.as_bytes(), "application/json")?;
+        self.say("compact", &snapshot_key, Phase::Compact, size, Some(size));
 
         // Deleting is only safe while the lease is still ours.
         lease.renew(&mut self.s3, LEASE_TTL_MS)?;
@@ -236,11 +256,13 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         if grace_ms < MIN_GC_GRACE_MS {
             return Err(Error::invalid("gc grace", "must be at least 12 hours"));
         }
-        self.with_lease(|r, lease| r.gc_held(grace_ms, lease))
+        self.operation("gc", "", Phase::Gc, |r| {
+            r.with_lease(|r, lease| r.gc_held(grace_ms, lease))
+        })
     }
 
     fn gc_held(&mut self, grace_ms: u64, lease: &mut Lease) -> Result<GcReport> {
-        let pulled = self.pull()?;
+        let pulled = self.pull_inner()?;
         if !pulled.gaps.is_empty() {
             return Err(Error::Conflict(
                 "the journal has gaps; not collecting".into(),
@@ -298,6 +320,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let scanned = blobs.len();
         let mut referenced = 0;
         let mut doomed = Vec::new();
+        let mut doomed_bytes = 0u64;
         for o in blobs {
             let id = o.key.rsplit('/').next().unwrap_or_default();
             if live.contains(id) {
@@ -306,11 +329,14 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 .last_modified
                 .is_some_and(|t| now.saturating_sub(t.as_ms()) > grace_ms)
             {
+                doomed_bytes += o.size;
                 doomed.push(o.key);
             }
         }
         lease.renew(&mut self.s3, LEASE_TTL_MS)?;
+        self.say("gc", "", Phase::Gc, 0, Some(doomed_bytes));
         let deleted = self.delete_keys(&doomed)?;
+        self.say("gc", "", Phase::Gc, doomed_bytes, Some(doomed_bytes));
         Ok(GcReport {
             scanned,
             referenced,
@@ -342,7 +368,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             if self.local.mirrored.get(path) == Some(&r.rev) {
                 continue;
             }
-            let data = self.content_of(r)?;
+            let data = self.content_of_as("mirror", r)?;
             let key = self.mirror_key(path);
             self.s3.put_object(PutObject::new(key, data))?;
             self.local.mirrored.insert(path.clone(), r.rev.clone());
@@ -376,7 +402,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             "logs/{}/{}/{:08}.jsonl",
             self.client, self.session, self.log_seq
         ));
-        self.put_body(&key, segment.as_bytes(), "application/x-ndjson")
+        // The record of what was done (a cancelled sync included) is written regardless.
+        self.uncancellable(|r| r.put_body(&key, segment.as_bytes(), "application/x-ndjson"))
     }
 }
 

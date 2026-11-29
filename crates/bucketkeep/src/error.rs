@@ -150,6 +150,9 @@ pub enum Error {
     /// The change feed cannot continue from a cursor: it was trimmed past it, or the cursor
     /// belongs to other state. The caller rescans and takes a new cursor.
     CursorExpired,
+    /// The caller raised the [`CancelToken`](crate::CancelToken) and the operation stopped. Not
+    /// retryable; staged and outbox state is left as it was, so the next call carries on.
+    Cancelled,
 }
 
 impl Error {
@@ -177,11 +180,29 @@ impl Error {
         }
     }
 
-    /// The failure kind when this is a transport error.
+    /// The failure kind when this is a transport error ([`TransportKind::Cancelled`] for
+    /// [`Error::Cancelled`] too, so both ways a cancellation surfaces read alike).
     pub fn transport_kind(&self) -> Option<TransportKind> {
         match self {
             Self::Transport { kind, .. } => Some(*kind),
+            Self::Cancelled => Some(TransportKind::Cancelled),
             _ => None,
+        }
+    }
+
+    /// Whether the operation was stopped by its cancel token: [`Error::Cancelled`], or a
+    /// transport that reports [`TransportKind::Cancelled`].
+    pub fn is_cancelled(&self) -> bool {
+        self.transport_kind() == Some(TransportKind::Cancelled)
+    }
+
+    /// [`Error::Cancelled`] for a transport's cancellation, the error itself otherwise.
+    #[must_use]
+    pub fn normalize_cancelled(self) -> Self {
+        if self.is_cancelled() {
+            Self::Cancelled
+        } else {
+            self
         }
     }
 
@@ -238,6 +259,7 @@ impl fmt::Display for Error {
             Self::CursorExpired => f.write_str(
                 "the change feed no longer reaches back to that cursor; rescan and take a new one",
             ),
+            Self::Cancelled => f.write_str("cancelled"),
         }
     }
 }
@@ -321,6 +343,23 @@ mod tests {
         // Assert
         assert_eq!(back, kind);
         assert_eq!(unknown, TransportKind::Other);
+    }
+
+    #[test]
+    fn reads_as_cancelled_when_transport_reports_cancellation() {
+        // Arrange
+        let from_transport = Error::transport(TransportKind::Cancelled, "stopped");
+        // Act
+        let normalized = from_transport.clone().normalize_cancelled();
+        // Assert
+        assert!(from_transport.is_cancelled());
+        assert_eq!(normalized, Error::Cancelled);
+        assert!(!Error::Cancelled.is_retryable());
+        assert_eq!(
+            Error::Cancelled.transport_kind(),
+            Some(TransportKind::Cancelled)
+        );
+        assert_eq!(Error::Cancelled.to_string(), "cancelled");
     }
 
     #[test]

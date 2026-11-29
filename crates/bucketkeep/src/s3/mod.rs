@@ -12,6 +12,10 @@ mod multipart;
 mod object;
 mod retry;
 
+#[cfg(test)]
+#[path = "progress_suites_test.rs"]
+mod progress_tests;
+
 pub use bucket::{BucketInfo, VersioningStatus};
 pub use client::{Observer, OpEvent, RawRequest, S3Client, check_response};
 pub(crate) use config::valid_client_id;
@@ -24,4 +28,4 @@ pub use object::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use retry::ThreadSleeper;
-pub use retry::{NoSleep, RetryPolicy, Sleeper};
+pub use retry::{CANCEL_SLICE_MS, NoSleep, RetryPolicy, Sleeper};

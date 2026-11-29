@@ -11,10 +11,10 @@ use bucketkeep::http::{Headers, HttpRequest, HttpResponse, Method, Transport};
 use bucketkeep::json::{self, Value};
 use bucketkeep::s3::{Addressing, Config, Credentials, RawRequest, S3Client, check_response};
 use bucketkeep::sync::{
-    Change, ChangeKind, Choice, ClientId, ClientInfo, CompactOptions, Cursor, EncryptionKey, Entry,
-    ImportContent, ImportEntry, ImportOutcome, ImportReport, ImportStatus, MemoryStateStore,
-    Policy, PutOptions, Replica, ReplicaOptions, Retention, RevId, Revision, StateStore,
-    SyncReport,
+    Change, ChangeKind, Choice, ClientId, ClientInfo, CompactOptions, Cursor, Decision,
+    EncryptionKey, Entry, ImportContent, ImportEntry, ImportOutcome, ImportReport, ImportStatus,
+    MemoryStateStore, Policy, PutOptions, Replica, ReplicaOptions, Resolvers, Retention, RevId,
+    Revision, Settled, StateStore, SyncReport, resolver,
 };
 use bucketkeep::time::{Clock, FixedClock};
 use bucketkeep::{Error, Result, TransportKind};
@@ -143,6 +143,50 @@ fn config(args: &Value) -> Result<Config> {
     Ok(config)
 }
 
+fn builtin_resolver(name: &str) -> Result<resolver::Builtin> {
+    match name {
+        "lww" => Ok(resolver::lww()),
+        "keep_both" => Ok(resolver::keep_both()),
+        "prefer_delete" => Ok(resolver::prefer_delete()),
+        "prefer_edit" => Ok(resolver::prefer_edit()),
+        "manual" => Ok(resolver::manual()),
+        _ => Err(Error::invalid(
+            "resolver",
+            "use lww, keep_both, prefer_delete, prefer_edit or manual",
+        )),
+    }
+}
+
+/// `{routes: [{glob | prefix, resolver}], fallback?}`: built-in resolvers routed by path. Custom
+/// resolvers are Rust code and not reachable from a host.
+fn resolvers(v: &Value) -> Result<Resolvers> {
+    let mut out = Resolvers::new();
+    for route in v
+        .get("routes")
+        .and_then(Value::as_array)
+        .unwrap_or_default()
+    {
+        let resolver = builtin_resolver(str_arg(route, "resolver")?)?;
+        out = match (
+            route.get("glob").and_then(Value::as_str),
+            route.get("prefix").and_then(Value::as_str),
+        ) {
+            (Some(glob), None) => out.on(glob, resolver),
+            (None, Some(prefix)) => out.on_prefix(prefix, resolver),
+            _ => {
+                return Err(Error::invalid(
+                    "routes",
+                    "give each route a glob or a prefix",
+                ));
+            }
+        };
+    }
+    if let Some(name) = v.get("fallback").and_then(Value::as_str) {
+        out = out.fallback(builtin_resolver(name)?);
+    }
+    Ok(out)
+}
+
 fn options(args: &Value) -> Result<ReplicaOptions> {
     let mut o = ReplicaOptions::default();
     let Some(v) = args.get("options") else {
@@ -164,6 +208,9 @@ fn options(args: &Value) -> Result<ReplicaOptions> {
     }
     if let Some(b) = v.get("prefer_edit").and_then(Value::as_bool) {
         o.prefer_edit = b;
+    }
+    if let Some(r) = v.get("resolvers").filter(|r| !matches!(r, Value::Null)) {
+        o.resolver = Some(Box::new(resolvers(r)?));
     }
     if let Some(n) = opt_u64(v, "inline_max") {
         o.inline_max = usize::try_from(n).map_err(|_| Error::invalid("inline_max", "too large"))?;
@@ -284,6 +331,7 @@ fn error_value(e: &Error) -> Value {
         Error::Conflict(_) => "conflict",
         Error::Io(_) => "io",
         Error::CursorExpired => "cursor_expired",
+        Error::Cancelled => "cancelled",
         _ => "other",
     };
     let mut fields = vec![
@@ -401,6 +449,33 @@ fn report_value(r: &SyncReport) -> Value {
             ),
         ),
         ("changes", changes_value(&r.changes)),
+        (
+            "settled",
+            Value::Array(r.settled.iter().map(settled_value).collect()),
+        ),
+    ])
+}
+
+fn decision_name(d: &Decision) -> &'static str {
+    match d {
+        Decision::Keep(_) => "keep",
+        Decision::Write(_) => "write",
+        Decision::Delete => "delete",
+        Decision::KeepBoth => "keep_both",
+        Decision::Defer => "defer",
+        Decision::With(inner, _) => decision_name(inner),
+    }
+}
+
+fn settled_value(s: &Settled) -> Value {
+    Value::object([
+        ("path", Value::from(s.path.as_str())),
+        ("decision", Value::from(decision_name(&s.decision))),
+        ("winner", Value::from(s.winner.as_str())),
+        (
+            "losers",
+            Value::Array(s.losers.iter().map(|l| Value::from(l.as_str())).collect()),
+        ),
     ])
 }
 

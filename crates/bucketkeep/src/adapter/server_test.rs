@@ -180,3 +180,16 @@ fn answers_not_implemented_when_backend_has_no_versioning() {
     assert_eq!(resp.status, 501);
     assert!(String::from_utf8_lossy(&resp.body).contains("NotImplemented"));
 }
+
+#[test]
+fn stores_nothing_when_the_cancel_token_is_raised_before_the_request() {
+    // Arrange
+    let mut server = plain();
+    let cancel = crate::CancelToken::new();
+    cancel.cancel();
+    // Act
+    let out = server.send_cancellable(&request(Method::Put, "/b/k", b"v"), &cancel);
+    // Assert
+    assert_eq!(out, Err(crate::Error::Cancelled));
+    assert!(server.keys("b").is_empty());
+}

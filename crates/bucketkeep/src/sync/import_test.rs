@@ -170,12 +170,12 @@ fn keeps_last_writer_order_when_history_arrives_device_by_device() {
     let net = net();
     let entries = three_devices();
     let want = expected(&entries);
-    let opts = ReplicaOptions {
+    let opts = || ReplicaOptions {
         prefer_edit: false,
         ..ReplicaOptions::default()
     };
-    let mut importer = open_with(&net, "importer", opts.clone());
-    let mut other = open_with(&net, "other", opts);
+    let mut importer = open_with(&net, "importer", opts());
+    let mut other = open_with(&net, "other", opts());
     // Act
     importer.import("first", entries.into_iter()).unwrap();
     importer.sync().unwrap();
@@ -596,12 +596,12 @@ fn imports_directories_symlinks_and_deletes_when_entries_have_those_kinds() {
 fn stores_large_content_in_chunks_when_it_exceeds_the_inline_limit() {
     // Arrange
     let net = net();
-    let opts = ReplicaOptions {
+    let opts = || ReplicaOptions {
         inline_max: 16,
         ..ReplicaOptions::default()
     };
-    let mut importer = open_with(&net, "importer", opts.clone());
-    let mut other = open_with(&net, "other", opts);
+    let mut importer = open_with(&net, "importer", opts());
+    let mut other = open_with(&net, "other", opts());
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     let entry = ImportEntry::file("big.bin", big.clone(), cid("phone"), t(1));
     // Act
@@ -685,12 +685,12 @@ fn keeps_importing_ids_and_state_when_the_replica_restarts() {
 fn seals_the_marker_when_the_bucket_is_encrypted() {
     // Arrange
     let net = net();
-    let opts = ReplicaOptions {
+    let opts = || ReplicaOptions {
         encryption: Some(EncryptionKey::from_bytes([7u8; 32])),
         ..ReplicaOptions::default()
     };
-    let mut importer = open_with(&net, "importer", opts.clone());
-    let mut other = open_with(&net, "other", opts);
+    let mut importer = open_with(&net, "importer", opts());
+    let mut other = open_with(&net, "other", opts());
     // Act
     importer
         .import("legacy", by_time(three_devices()).into_iter())
@@ -916,4 +916,31 @@ fn saves_no_whole_state_per_entry_when_importing_many_entries() {
     let appends = *store.appends.lock().unwrap() - appends_before;
     assert_eq!(saves, 0, "no whole-state save per entry");
     assert!(appends < 10, "{appends} appends for 20 entries");
+}
+
+#[test]
+fn settles_concurrent_heads_once_when_an_import_leaves_them_and_a_resolver_is_installed() {
+    // Arrange: the older laptop entry arrives after the newer phone one, so it does not
+    // supersede it and both stay heads of the path.
+    let net = net();
+    let opts = ReplicaOptions {
+        resolver: Some(Box::new(crate::sync::resolver::lww())),
+        ..ReplicaOptions::default()
+    };
+    let mut importer = open_with(&net, "importer", opts);
+    let entries = vec![
+        file("a.txt", "phone-late", "phone", 7),
+        file("a.txt", "laptop-early", "laptop", 3),
+    ];
+    importer.import("legacy", entries.into_iter()).unwrap();
+    // Act
+    let first = importer.sync().unwrap();
+    let second = importer.sync().unwrap();
+    // Assert
+    assert_eq!(first.settled.len(), 1);
+    assert_eq!(first.settled[0].path.as_str(), "a.txt");
+    assert_eq!(first.conflicts_resolved, 1);
+    assert!(second.settled.is_empty());
+    assert!(importer.conflicts().is_empty());
+    assert_eq!(importer.get("a.txt").unwrap(), b"phone-late");
 }

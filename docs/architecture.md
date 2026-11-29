@@ -16,7 +16,7 @@ inside WebAssembly where the host provides both.
 |---|---|---|
 | Primitives | `crypto`, `encoding`, `json`, `xml`, `time`, `rand` | Thin wrappers over RustCrypto, `serde_json` and `quick-xml`; `encoding`, `time` and `rand` are in-tree. |
 | HTTP | `http` | Request/response model, URL, header map, `Transport` trait, native HTTP/1.1 and HTTPS client over `ureq` (feature `std-transport`, default-on; `--no-default-features` leaves only the sans-IO core and `Transport`). |
-| S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction (`TransportKind` says which transport failures retry); raw escape hatch. |
+| S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction (`TransportKind` says which transport failures retry); progress and cancellation on every call; raw escape hatch. |
 | Sync | `sync` | Revisions and per-client journals, HLC ordering, fold into heads, conflict policies, replica, snapshots and compaction, GC, leases, shared client metadata, operation log, envelope encryption, three-way reconcile. |
 | Local trees | `fs` | Native only: scan, apply, `sync_tree`. |
 | S3 adapter | `adapter` | `S3Adapter<B: ObjectBackend>`: a `Transport` that answers S3 requests from storage that is not an S3 server (`DirBackend`: a folder; `MemBackend` behind `testing::MemoryS3`). |
@@ -111,6 +111,50 @@ are freed before the engine starts). Whole saves serialise the state one revisio
 still build the full text. Listing, `stat` under a manual policy and conflict scans walk every
 path. Compaction with a retention policy is what shrinks it.
 
+## Conflict resolution
+
+Without a resolver, a pull settles conflicts by `policy` (`sync/conflict.rs`). With
+`ReplicaOptions::resolver` (`sync/resolver.rs`), `Replica::settle` takes the resolver out of the
+options, and for every conflict it has not already settled builds a `ConflictContext` (the heads,
+the nearest common ancestor from `State::common_ancestor`, and a reader that goes through
+`content_of`), asks, and turns the `Decision` into revisions in `carry_out`. `Keep` and `Delete`
+compare with the head the fold shows (`winner(heads, prefer_edit)`) and write only when it
+differs; `Write` and `KeepBoth` always write. Every settlement revision names all the heads as
+parents, and extra writes are skipped when their path already shows that content. Everything goes
+through one `stage` call, so it reaches the change tracker (as part of the pull's batch), the
+incremental persistence and the push like any other write. A conflict settled without a write
+stays a fork in the fold, so `settled_heads` (in memory) records which heads were decided: the
+resolver is not asked again while they stay the same, and `Replica::conflicts` lists only what
+was deferred. Routing (`Resolvers`) is plain glob matching over the path; `**` is a whole folder
+level, `*` and `?` stay inside one.
+
+## Progress and cancellation
+
+`progress.rs` holds `Progress` (a trait, with closures as implementations), `CancelToken` (a shared
+atomic flag) and `CallOptions`, the pair both `S3Client` and `ReplicaOptions::call` carry. Both
+are checked at the same few places, so one token stops everything:
+
+- `S3Client::execute` checks the token before every attempt, reports `0 -> bytes` for the request
+  (`Upload` for `PutObject`/`UploadPart`, `Download` for `GetObject`, `Request` otherwise), passes
+  the token to `Transport::send_cancellable` and waits between retries with
+  `Sleeper::sleep_cancellable`. Both are default methods, so a custom `Transport` or `Sleeper`
+  compiles unchanged; `StdTransport` overrides the first to read and write in 16 KiB slices that
+  look at the token. A transport's `TransportKind::Cancelled` is normalised to `Error::Cancelled`.
+- `Replica` reports through `opts.call.progress`. Public operations without a byte stream run in
+  `Replica::operation` (check the token, report a start, report the bytes moved at the end); the
+  content paths report per chunk themselves (`attach_stream`, `content_to`), the journal paths per
+  entry (`fetch_journal`, `write_outbox`), and compaction and GC per object they write or
+  delete. Nested calls (`sync` -> `push` -> `pull`) use unwrapped inner functions so an operation
+  reports once.
+- Content is streamed: `chunker::for_each_chunk` buffers at most `chunk_params.max` bytes and
+  yields the same boundaries as the whole-slice splitter, so a `put_reader` stream and a `put`
+  of the same bytes make the same chunks and dedupe. `content_to` verifies each chunk before
+  writing it, then the whole file's length and hash.
+
+Cancelling never needs undoing. `put` stages a revision only after its content is uploaded, a
+frozen outbox is rewritten identically by the next push (or recognised as already written), and a
+pull records its cursor and keeps what it folded.
+
 ## Change reporting
 
 A pull folds revisions through `Replica::fold`, which notes, the first time a batch touches a path,
@@ -119,7 +163,8 @@ settlement, so copies and merges are part of it) only the touched paths are comp
 they show now: the work is proportional to the changed paths. A path that shows the same
 thing as before is dropped; a rename's delete is folded into the destination's `Moved`; the
 rest is sorted by (hlc, client, rev, path), so every replica lists the same changes the same way.
-Settlement writes reach the tracker through `apply_resolution`, the one place that stages them.
+Settlement writes reach the tracker through `apply_resolution` and `carry_out`, the places that
+stage them.
 
 The result goes two places: `SyncReport::changes` and the feed in the local state
 (`sync/changes.rs`). The feed is local rather than derived from the journals because compaction

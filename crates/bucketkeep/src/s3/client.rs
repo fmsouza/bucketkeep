@@ -8,7 +8,7 @@ use crate::http::{HttpRequest, HttpResponse, Method, Transport, Url};
 use crate::sigv4::{self, PayloadHash, SigningParams};
 use crate::time::{Clock, Timestamp, parse_http_date};
 use crate::xml;
-use crate::{Error, Result, ServiceError};
+use crate::{CallOptions, CancelToken, Error, Phase, Progress, Result, ServiceError};
 
 use super::{Addressing, Config, Sleeper};
 
@@ -67,6 +67,8 @@ pub(crate) struct Call {
     pub key: String,
     pub req: HttpRequest,
     pub retry: Retry,
+    /// What progress events call this.
+    pub phase: Phase,
     /// The operation can answer 200 with an `<Error>` body (copies, multipart completion).
     pub error_in_body: bool,
 }
@@ -78,6 +80,11 @@ impl Call {
             key: key.to_string(),
             req,
             retry: Retry::ByMethod,
+            phase: match op {
+                "PutObject" | "UploadPart" => Phase::Upload,
+                "GetObject" => Phase::Download,
+                _ => Phase::Request,
+            },
             error_in_body: false,
         }
     }
@@ -98,6 +105,7 @@ pub struct S3Client<T: Transport> {
     /// Correction applied to the signing time after the server reports clock skew.
     skew_ms: i64,
     calls: u64,
+    call: CallOptions,
 }
 
 impl<T: Transport> std::fmt::Debug for S3Client<T> {
@@ -226,6 +234,7 @@ impl<T: Transport> S3Client<T> {
             server_time: None,
             skew_ms: 0,
             calls: 0,
+            call: CallOptions::default(),
         }
     }
 
@@ -241,6 +250,58 @@ impl<T: Transport> S3Client<T> {
     pub fn with_observer(mut self, observer: Observer) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    /// Builder: report every call to `progress`. Each call reports at least a `done == 0` event
+    /// and, once it succeeds, a final one (see [`ProgressEvent`](crate::ProgressEvent)).
+    #[must_use]
+    pub fn with_progress(mut self, progress: Arc<dyn Progress>) -> Self {
+        self.call.progress = progress;
+        self
+    }
+
+    /// Builder: stop every call with [`Error::Cancelled`] once `cancel` is raised. The token is
+    /// checked before every request, inside the transport while bytes move (see
+    /// [`Transport::send_cancellable`]) and while waiting to retry.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.call.cancel = cancel;
+        self
+    }
+
+    /// Run `f` with no cancel token, for cleanup that must finish after a cancellation (aborting
+    /// a multipart upload, releasing a lease). The client's token is back afterwards.
+    pub(crate) fn uncancellable<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::take(&mut self.call.cancel);
+        let out = f(self);
+        self.call.cancel = saved;
+        out
+    }
+
+    /// Replace only the cancel token (a [`Replica`](crate::sync::Replica) installs its own,
+    /// combined with the client's).
+    pub fn set_cancel(&mut self, cancel: CancelToken) {
+        self.call.cancel = cancel;
+    }
+
+    /// Replace the progress receiver and cancel token every call uses.
+    pub fn set_call_options(&mut self, call: CallOptions) {
+        self.call = call;
+    }
+
+    /// The progress receiver and cancel token calls use.
+    pub fn call_options(&self) -> &CallOptions {
+        &self.call
+    }
+
+    /// Run `f` with `call` in place of the client's own progress receiver and cancel token, for
+    /// one transfer an app tracks apart from the rest. The client's own are back afterwards (not
+    /// if `f` panics).
+    pub fn with_call<R>(&mut self, call: &CallOptions, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = std::mem::replace(&mut self.call, call.clone());
+        let out = f(self);
+        self.call = saved;
+        out
     }
 
     /// Replace the observer.
@@ -384,6 +445,7 @@ impl<T: Transport> S3Client<T> {
 
     /// Sign, send, retry and map one call.
     pub(crate) fn execute(&mut self, call: Call) -> Result<HttpResponse> {
+        self.call.cancel.check()?;
         self.check_cleartext(&call.req.url)?;
         let policy = self.config.retry();
         let attempts = policy.max_attempts.max(1);
@@ -391,13 +453,26 @@ impl<T: Transport> S3Client<T> {
             Retry::Safe => true,
             Retry::ByMethod => call.req.method.is_idempotent(),
         };
+        let upload = call.phase == Phase::Upload;
+        let out_len = call.req.body.len() as u64;
+        self.call.report(
+            call.op,
+            &call.key,
+            call.phase,
+            0,
+            if upload { Some(out_len) } else { None },
+        );
         let mut attempt = 0;
         loop {
             attempt += 1;
+            self.call.cancel.check()?;
             let mut req = call.req.clone();
             self.sign(&mut req)?;
             let started = self.clock.now_ms();
-            let sent = self.transport.send(&req);
+            let sent = self
+                .transport
+                .send_cancellable(&req, &self.call.cancel)
+                .map_err(Error::normalize_cancelled);
             let (status, bytes_in) = match &sent {
                 Ok(r) => (Some(r.status), r.body.len() as u64),
                 Err(_) => (None, 0),
@@ -419,7 +494,12 @@ impl<T: Transport> S3Client<T> {
                 error: result.as_ref().err().map(ToString::to_string),
             });
             match result {
-                Ok(r) => return Ok(r),
+                Ok(r) => {
+                    let moved = if upload { out_len } else { r.body.len() as u64 };
+                    self.call
+                        .report(call.op, &call.key, call.phase, moved, Some(moved));
+                    return Ok(r);
+                }
                 Err(e) if retry_safe && attempt < attempts && e.is_retryable() => {
                     if let Error::Service(se) = &e
                         && se.code == "RequestTimeTooSkewed"
@@ -429,7 +509,8 @@ impl<T: Transport> S3Client<T> {
                     }
                     self.calls = self.calls.wrapping_add(1);
                     let seed = (started ^ self.calls.rotate_left(32) ^ u64::from(attempt)) | 1;
-                    self.sleeper.sleep_ms(policy.delay_ms(attempt, seed));
+                    self.sleeper
+                        .sleep_cancellable(policy.delay_ms(attempt, seed), &self.call.cancel)?;
                 }
                 Err(e) => return Err(e),
             }

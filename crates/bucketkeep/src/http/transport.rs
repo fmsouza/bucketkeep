@@ -1,7 +1,7 @@
 //! Requests, responses, and the trait that carries one to the other.
 
 use super::{Headers, Url};
-use crate::Result;
+use crate::{CancelToken, Result};
 
 /// HTTP methods S3 uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,20 +111,54 @@ impl HttpResponse {
 /// `Ok(HttpResponse)`. Only failures to exchange bytes (refused, reset, timed out, truncated) are
 /// `Err(Error::Transport { .. })`, built with [`Error::transport`](crate::Error::transport) and the [`TransportKind`](crate::TransportKind)
 /// that fits (`Other` when unsure); the client does not retry `Tls`, `TooLarge` or `Cancelled`.
+///
+/// The client calls [`Transport::send_cancellable`], which by default checks the token once and
+/// then calls [`Transport::send`], so a transport written before cancellation existed keeps
+/// compiling and still stops between requests. A transport that can stop while bytes move
+/// overrides it.
 pub trait Transport {
     /// Send `req` and return the full response.
     fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse>;
+
+    /// Send `req`, giving up with [`Error::Cancelled`](crate::Error::Cancelled) (or a
+    /// [`TransportKind::Cancelled`](crate::TransportKind::Cancelled) transport error) once
+    /// `cancel` is raised. Override it to check the token while the body goes out and the
+    /// response comes in; the default only checks before sending.
+    fn send_cancellable(
+        &mut self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+    ) -> Result<HttpResponse> {
+        cancel.check()?;
+        self.send(req)
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for Box<T> {
     fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse> {
         (**self).send(req)
     }
+
+    fn send_cancellable(
+        &mut self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+    ) -> Result<HttpResponse> {
+        (**self).send_cancellable(req, cancel)
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for &mut T {
     fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse> {
         (**self).send(req)
+    }
+
+    fn send_cancellable(
+        &mut self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+    ) -> Result<HttpResponse> {
+        (**self).send_cancellable(req, cancel)
     }
 }
 
@@ -154,6 +188,19 @@ mod tests {
         let resp = t.send(&req).unwrap();
         // Assert
         assert_eq!(resp.body, b"x");
+    }
+
+    #[test]
+    fn refuses_to_send_when_token_is_raised_and_transport_has_no_cancel_support() {
+        // Arrange
+        let mut t: Box<dyn Transport> = Box::new(Echo);
+        let req = HttpRequest::new(Method::Get, Url::parse("http://h/").unwrap());
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        // Act
+        let out = t.send_cancellable(&req, &cancel);
+        // Assert
+        assert_eq!(out, Err(crate::Error::Cancelled));
     }
 
     #[test]

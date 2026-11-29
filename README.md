@@ -100,6 +100,8 @@ A failed exchange is `Error::Transport { kind, detail }`. `kind` is a `Transport
 `Other`; the enum is `#[non_exhaustive]`), so an app can say "check your connection" or "fix the
 certificate" without parsing text. `Error::transport_kind()` reads it from any `Error`. The client
 retries every kind except `Tls`, `TooLarge` and `Cancelled`, which `is_retryable()` also excludes.
+A call stopped through its `CancelToken` (see [Progress and cancellation](#progress-and-cancellation))
+fails with `Error::Cancelled`; a transport that reports `TransportKind::Cancelled` is mapped to it.
 A custom `Transport` builds its failures with `Error::transport(kind, detail)`; a WASM host may
 add `"kind": "timed_out"` (any name `TransportKind::as_str` gives) next to `"error"` in its
 answer, and error objects report it as `transport_kind`.
@@ -182,6 +184,60 @@ what it staged stays staged. The replica still keeps every revision in memory (s
 `prefer_edit` (on by default) makes an edit win over a concurrent delete. Nothing is ever lost:
 every losing revision stays in `history()` until compaction's retention drops it.
 
+#### Your own rules
+
+For anything the three policies cannot say, install a resolver in `ReplicaOptions::resolver`. A
+pull asks it about every path whose heads disagree, and it answers with a `Decision`: `Keep(rev)`,
+`Write(bytes)` (a merge), `Delete`, `KeepBoth`, `Defer` (leave it open for `resolve()`), or any of
+those plus `ExtraWrite`s made in the same commit. `Resolvers` routes paths to resolvers by glob or
+folder, and `lww()`, `keep_both()`, `prefer_delete()`, `prefer_edit()` and `manual()` are the
+built-in policies as building blocks.
+
+```rust
+use bucketkeep::sync::resolver::{lww, prefer_delete};
+use bucketkeep::sync::{ConflictContext, Decision, ExtraWrite, Kind, Resolvers};
+
+// Keep the newest edit and the losing one under versions/<path>/<client>-<time>.
+fn keep_loser_as_version(c: &ConflictContext<'_>) -> bucketkeep::Result<Decision> {
+    let newest = c.deterministic_tiebreak();
+    let mut extra = Vec::new();
+    // Only files have content to keep; a losing delete has none.
+    for loser in c.heads.iter().filter(|h| h.rev != newest.rev && h.kind == Kind::File) {
+        let name = format!("versions/{}/{}-{}", c.path, loser.client, loser.hlc.physical_ms);
+        extra.push(ExtraWrite::new(&name, c.content(&loser.rev)?)?);
+    }
+    Ok(Decision::Keep(newest.rev.clone()).with(extra))
+}
+
+let options = ReplicaOptions {
+    resolver: Some(Box::new(
+        Resolvers::new()
+            .on("photos/*/develop.json", keep_loser_as_version)
+            .on("photos/*/deleted", prefer_delete())
+            .fallback(lww()),
+    )),
+    ..ReplicaOptions::default()
+};
+```
+
+`ConflictContext` carries the path, every head (`heads`), the nearest common ancestor when the
+history has one (`base`, for three-way merges) and `content(&rev)` to read any of their content on
+demand. `SyncReport::settled` lists each decision (`path`, `decision`, `winner`, `losers`) once.
+A resolver must be **deterministic**: the same heads and content must give the same decision on
+every replica, with no wall clock or randomness, because replicas settle the same conflict
+independently. `Keep` and `Delete` write nothing when the outcome is what every replica already
+shows (the last writer, with `prefer_edit` deciding edit against delete); anything else is one
+revision whose parents are all the heads, and extra writes that already show the same content are
+skipped, so replicas settling the same way never pile up copies. If two replicas write different
+merges at once, those merges are a conflict again and the resolver sees them as the heads. A
+conflict settled without a write stays a fork in history; the replica remembers (in memory) that
+it decided, so after a restart it is decided and reported once more.
+A resolver that returns an error fails the pull (nothing is saved and the next pull asks again),
+so return `Defer` for a conflict you cannot decide rather than an error. `base` is what this
+replica's history holds: a replica that loaded a snapshot or compacted old history may have no
+common ancestor where another has one, so a merge should cope with `base` being `None`.
+Options holding a resolver cannot be cloned.
+
 ### What changed
 
 `sync()` (and `pull()`/`push()`) returns `SyncReport::changes`: one `Change { path, kind, rev,
@@ -209,6 +265,58 @@ was lost), fails with `Error::CursorExpired`: rescan with `list("")`, and contin
 `change_cursor()` taken before the scan. State saved before this feed existed starts with an empty
 one: its existing files are not in it, so rescan once.
 
+### Progress and cancellation
+
+Every call can report how far it got and be stopped, small files included. Both are off until
+you ask: `ReplicaOptions::call` and `S3Client` carry a `CallOptions { progress, cancel }` whose
+defaults do nothing, so existing code is unchanged.
+
+```rust
+use std::sync::Arc;
+use bucketkeep::{CancelToken, ProgressEvent};
+
+let cancel = CancelToken::new();
+let opts = ReplicaOptions::default()
+    .with_progress(Arc::new(|e: &ProgressEvent| {
+        // e.op ("put", "sync", ...), e.path (file path or journal/snapshot key), e.phase
+        // (Upload, Download, PullJournal, PushCommit, Compact, Gc, Request, Stage), e.done, e.total
+        println!("{} {}: {}/{:?}", e.op, e.path, e.done, e.total);
+    }))
+    .with_cancel(cancel.clone());
+let mut replica = Replica::open(s3, opts, store)?;
+
+// From a "pause" button, another thread, or the progress callback itself:
+cancel.cancel();   // the running call returns Error::Cancelled; cancel.reset() to run again
+```
+
+- **Events.** Every object (a file, a journal entry, a snapshot) reports `0 -> total`, and a file
+  also after each chunk, so a 3 KiB file gives `0, 3072` and a 200 MB one gives a step per chunk.
+  Operations without bytes (`delete`, `rename`, leases) report a start and an end. The replica
+  reports its own steps; a receiver set on the `S3Client` (`with_progress`) additionally sees
+  each request.
+- **Where it stops.** The token is checked before every request, between chunks, inside the
+  transport while bytes move (`Transport::send_cancellable`; `StdTransport` looks every 16 KiB,
+  and a socket already blocked ends at `io_timeout`) and during retry back-off
+  (`Sleeper::sleep_cancellable` wakes every 25 ms). A transport or sleeper written before this
+  existed keeps compiling: the defaults check the token before sending and between slices of a wait.
+- **Resuming.** A cancelled call leaves staged changes and the outbox as they were. The next
+  `sync()` carries on: a commit is written once (an interrupted write is found and recognised, not
+  repeated), a pull continues after the entries it already read, and chunks already uploaded are
+  found in place.
+- **Per call.** `replica.with_call(&CallOptions { progress, cancel }, |r| r.get("a"))` swaps the
+  options for one call (also on `S3Client`); `get_with` and `put_with` are shorthands, and
+  `set_call_options` replaces them for good. The replica puts its token on its S3 client next to
+  the client's own: either stops it. Cleanup that must finish (releasing the maintenance lease,
+  aborting a multipart upload, recording staged chunks, flushing the log) ignores the token.
+- **Big files.** `put_reader(path, &mut reader, len, opts)` and `get_to(path, &mut writer)` move a
+  file one chunk at a time (at most `chunk_params.max` bytes in memory; each chunk is checked
+  against its hash before it is written), so a multi-gigabyte video never sits in memory. `put` and
+  `get` are thin wrappers. `get_to` checks the whole file's hash after the last chunk: on an
+  error, discard what the writer received.
+- **Not reported.** Methods that only read the local state (`stat`, `list`, `history`,
+  `conflicts`, `changes_since`, `pending`, `reconcile`) do no I/O and neither report nor cancel.
+  `sync_tree` (the folder helper) still reads each file whole.
+
 ### Maintenance
 
 ```rust
@@ -229,6 +337,7 @@ writes where the store supports them), so only one replica does maintenance at a
 |---|---|---|
 | `prefix` | `""` | Keep everything under this folder of the bucket. |
 | `policy`, `prefer_edit` | LWW, `true` | Conflict handling. |
+| `resolver` | none | Your own conflict resolution; replaces `policy` (see [Your own rules](#your-own-rules)). |
 | `inline_max` | 4096 | Content up to this size lives in the journal record. |
 | `chunk_params` | 256 KiB / 1 MiB / 4 MiB | Chunk sizes (min/avg/max). |
 | `encryption` | none | `EncryptionKey::from_bytes` or `from_passphrase`: journal, snapshots, blobs and logs are sealed with ChaCha20-Poly1305 and blob names are keyed hashes. The bucket then holds no paths, names or content in the clear. |
@@ -236,6 +345,7 @@ writes where the store supports them), so only one replica does maintenance at a
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
 | `skip_damaged` | `false` | Step over a journal entry that is present but unreadable (corrupt, fails decryption, wrong client or sequence) instead of retrying it forever. It is recorded in the local state and listed once in `SyncReport::skipped`; that commit's changes are lost. Missing entries are still waited for. |
 | `change_feed_limit` | 10 000 | Entries the change feed keeps for `changes_since`; older ones are dropped and cursors older than the oldest kept fail with `CursorExpired`. |
+| `call` | no-op | `CallOptions { progress, cancel }`: the progress receiver and cancel token (see [Progress and cancellation](#progress-and-cancellation)); builders `with_progress` and `with_cancel`. |
 | `client_info` | none | `ClientInfo { name, platform, app_version }`. Published to `.bucketkeep/clients/<client>.json` (sealed when encrypted) on the first sync after open, whenever it changes, and on each push that pushed something, with the server time as `last_seen`. `Replica::clients()` lists every client's record; `Replica::forget_client()` removes your own. A failed record write never fails the sync (the next push retries it). Compaction and GC leave these records alone. |
 
 ### Bucket layout
@@ -366,7 +476,18 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 
 `config` is `{client_id, endpoint, bucket, access_key_id, secret_access_key, session_token?,
 region?, addressing?, insecure_http?}`; `options` mirrors `ReplicaOptions` (`policy` is `last_writer_wins`,
-`keep_both` or `manual`; `encryption_key_b64` or `passphrase {text, salt_b64, iterations?}`).
+`keep_both` or `manual`; `encryption_key_b64` or `passphrase {text, salt_b64, iterations?}`;
+`resolvers` is `{routes: [{glob | prefix, resolver}], fallback?}` with built-in resolvers `lww`,
+`keep_both`, `prefer_delete`, `prefer_edit` and `manual`, and sync reports carry `settled`). Custom
+resolvers are Rust code and exist only natively.
+
+Progress and cancellation are not exposed through `bk_call`: a call is one synchronous run of
+the module, so nothing can reach it while it runs, and the host already owns the requests. The host
+stops a call from inside `http_send` instead: answer with `{"error": "...", "kind": "cancelled"}`
+and the call ends with error kind `cancelled` (`Error::Cancelled`), leaving the replica
+resumable, exactly as a native cancellation does. A host that wants byte progress counts the bytes
+of the requests it sends. `replica.put`/`get` hold whole files in memory (they are base64 in JSON
+anyway).
 
 `http_send` is synchronous. Hosts with blocking HTTP (wasmtime from Go, Python, Rust, .NET, the
 JVM; wasm3; WAMR) implement it directly. JavaScript hosts either run the module in a worker
