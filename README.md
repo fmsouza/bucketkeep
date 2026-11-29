@@ -93,6 +93,17 @@ impl Transport for MyClient {
 }
 ```
 
+### Transport errors
+
+A failed exchange is `Error::Transport { kind, detail }`. `kind` is a `TransportKind`
+(`NoNetwork`, `Lookup`, `Refused`, `TimedOut`, `Interrupted`, `Tls`, `TooLarge`, `Cancelled`,
+`Other`; the enum is `#[non_exhaustive]`), so an app can say "check your connection" or "fix the
+certificate" without parsing text. `Error::transport_kind()` reads it from any `Error`. The client
+retries every kind except `Tls`, `TooLarge` and `Cancelled`, which `is_retryable()` also excludes.
+A custom `Transport` builds its failures with `Error::transport(kind, detail)`; a WASM host may
+add `"kind": "timed_out"` (any name `TransportKind::as_str` gives) next to `"error"` in its
+answer, and error objects report it as `transport_kind`.
+
 ### Raw S3
 
 `S3Client` alone is a complete S3 client:
@@ -203,7 +214,7 @@ It imports two functions from module `bucketkeep_host`:
 
 | Import | Signature | Contract |
 |---|---|---|
-| `http_send` | `(ptr, len) -> u64` | Read `{method, url, headers, body_b64}`, perform the request, write `{status, headers, body_b64}` (or `{error}`) into a buffer from `bk_alloc`, return it packed. |
+| `http_send` | `(ptr, len) -> u64` | Read `{method, url, headers, body_b64}`, perform the request, write `{status, headers, body_b64}` (or `{error, kind?}`) into a buffer from `bk_alloc`, return it packed. |
 | `now_ms` | `() -> u64` | Milliseconds since the Unix epoch. |
 
 Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result": ...}` or
