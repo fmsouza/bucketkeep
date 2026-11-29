@@ -342,11 +342,28 @@ impl<T: Transport> S3Client<T> {
         sigv4::sign(req, &params, PayloadHash::Body);
     }
 
+    /// Refuse plain HTTP to anything but loopback unless the config allows it: SigV4 signs but
+    /// does not encrypt, whichever transport moves the bytes.
+    fn check_cleartext(&self, url: &Url) -> Result<()> {
+        if url.scheme == crate::http::Scheme::Http
+            && !url.is_loopback()
+            && !self.config.allows_insecure_http()
+        {
+            return Err(Error::invalid(
+                "endpoint",
+                "plain http to a non-loopback host sends data and tokens in the clear; use https \
+                 or Config::with_insecure_http",
+            ));
+        }
+        Ok(())
+    }
+
     /// Sign `req` as this client would and return it, without sending (for hosts that send
     /// requests themselves).
-    pub fn prepare(&self, mut req: HttpRequest) -> HttpRequest {
+    pub fn prepare(&self, mut req: HttpRequest) -> Result<HttpRequest> {
+        self.check_cleartext(&req.url)?;
         self.sign(&mut req);
-        req
+        Ok(req)
     }
 
     fn learn_date(&mut self, resp: &HttpResponse) {
@@ -367,6 +384,7 @@ impl<T: Transport> S3Client<T> {
 
     /// Sign, send, retry and map one call.
     pub(crate) fn execute(&mut self, call: Call) -> Result<HttpResponse> {
+        self.check_cleartext(&call.req.url)?;
         let policy = self.config.retry();
         let attempts = policy.max_attempts.max(1);
         let retry_safe = match call.retry {
@@ -429,6 +447,7 @@ impl<T: Transport> S3Client<T> {
             None => self.bucket_url(),
         };
         url.query.clone_from(&raw.query);
+        self.check_cleartext(&url)?;
         let mut req = HttpRequest::new(raw.method, url).with_body(raw.body.clone());
         for (k, v) in &raw.headers {
             set_header(&mut req, k, v)?;
@@ -675,6 +694,81 @@ mod tests {
         );
     }
 
+    struct Counter(usize);
+
+    impl crate::http::Transport for Counter {
+        fn send(
+            &mut self,
+            _req: &crate::http::HttpRequest,
+        ) -> crate::Result<crate::http::HttpResponse> {
+            self.0 += 1;
+            Ok(crate::http::HttpResponse {
+                status: 200,
+                headers: crate::http::Headers::new(),
+                body: Vec::new(),
+            })
+        }
+    }
+
+    fn remote_over_http(allow: bool) -> S3Client<Counter> {
+        let mut config = crate::s3::Config::new(
+            "c",
+            "http://s3.example.com",
+            "bkt",
+            crate::s3::Credentials::new("ak", "sk"),
+        )
+        .unwrap();
+        if allow {
+            config = config.with_insecure_http();
+        }
+        S3Client::with_clock(
+            config,
+            Counter(0),
+            std::sync::Arc::new(crate::time::FixedClock::new(T0)),
+        )
+    }
+
+    #[test]
+    fn refuses_request_when_plain_http_targets_remote_host() {
+        // Arrange
+        let mut c = remote_over_http(false);
+        // Act
+        let out = c.head_object("k");
+        // Assert
+        assert!(
+            matches!(out, Err(crate::Error::InvalidInput { .. })),
+            "{out:?}"
+        );
+        assert_eq!(c.transport_mut().0, 0);
+    }
+
+    #[test]
+    fn refuses_raw_build_when_plain_http_targets_remote_host() {
+        // Arrange
+        let c = remote_over_http(false);
+        let raw = RawRequest {
+            method: Method::Get,
+            key: Some("k".into()),
+            query: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        // Act
+        let out = c.build_raw(&raw);
+        // Assert
+        assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn sends_request_when_plain_http_is_explicitly_allowed() {
+        // Arrange
+        let mut c = remote_over_http(true);
+        // Act
+        let _ = c.head_object("k");
+        // Assert
+        assert_eq!(c.transport_mut().0, 1);
+    }
+
     #[test]
     fn signs_and_sends_anything_when_raw_request_is_used() {
         // Arrange
@@ -706,7 +800,7 @@ mod tests {
         };
         // Act
         let req = c.build_raw(&raw).unwrap();
-        let signed = c.prepare(req.clone());
+        let signed = c.prepare(req.clone()).unwrap();
         // Assert
         assert_eq!(
             req.url.to_string(),

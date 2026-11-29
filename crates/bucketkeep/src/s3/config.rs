@@ -53,6 +53,7 @@ pub struct Config {
     addressing: Addressing,
     credentials: Credentials,
     retry: RetryPolicy,
+    insecure_http: bool,
 }
 
 /// Whether `id` is a safe client id: 1 to 64 of `A-Z a-z 0-9 _ -`. Client ids become key
@@ -136,6 +137,7 @@ impl Config {
             addressing,
             credentials,
             retry: RetryPolicy::default(),
+            insecure_http: false,
         })
     }
 
@@ -159,6 +161,20 @@ impl Config {
             addressing
         };
         self
+    }
+
+    /// Builder: allow plain `http://` to a host other than loopback. Off by default: SigV4 signs
+    /// but does not encrypt, so content, keys and any session token would cross the network in
+    /// the clear. For test servers on a private network only.
+    #[must_use]
+    pub fn with_insecure_http(mut self) -> Self {
+        self.insecure_http = true;
+        self
+    }
+
+    /// Whether plain HTTP to a non-loopback host was allowed.
+    pub fn allows_insecure_http(&self) -> bool {
+        self.insecure_http
     }
 
     /// Builder: the retry policy.

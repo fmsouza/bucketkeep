@@ -129,6 +129,9 @@ fn config(args: &Value) -> Result<Config> {
     if let Some(r) = c.get("region").and_then(Value::as_str) {
         config = config.with_region(r);
     }
+    if c.get("insecure_http").and_then(Value::as_bool) == Some(true) {
+        config = config.with_insecure_http();
+    }
     match c.get("addressing").and_then(Value::as_str) {
         None => {}
         Some("path") => config = config.with_addressing(Addressing::Path),
@@ -608,7 +611,7 @@ fn prepare(args: &Value) -> Result<Value> {
             None => Vec::new(),
         },
     };
-    let signed = client.prepare(client.build_raw(&raw)?);
+    let signed = client.prepare(client.build_raw(&raw)?)?;
     json::parse(&request_to_json(&signed))
 }
 

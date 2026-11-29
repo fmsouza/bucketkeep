@@ -63,8 +63,9 @@ Two replicas with different client ids, on any machines, converge after each `sy
 
 ### HTTPS
 
-A std-only crate cannot do TLS safely, so `StdTransport` speaks plain HTTP and refuses
-non-loopback hosts unless `allow_insecure_http` is set. For HTTPS, hand bucketkeep the HTTP
+A std-only crate cannot do TLS safely, so `StdTransport` speaks plain HTTP. Whatever the
+transport, the client refuses plain `http://` to non-loopback hosts unless
+`Config::with_insecure_http()` (WASM: `"insecure_http": true`) allows it. For HTTPS, hand bucketkeep the HTTP
 client your app already trusts by implementing `Transport`. Send every header as given, since
 they are signed:
 
@@ -228,7 +229,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `replica.export_state` / `close` | `handle` |
 
 `config` is `{client_id, endpoint, bucket, access_key_id, secret_access_key, session_token?,
-region?, addressing?}`; `options` mirrors `ReplicaOptions` (`policy` is `last_writer_wins`,
+region?, addressing?, insecure_http?}`; `options` mirrors `ReplicaOptions` (`policy` is `last_writer_wins`,
 `keep_both` or `manual`; `encryption_key_b64` or `passphrase {text, salt_b64, iterations?}`).
 
 `http_send` is synchronous. Hosts with blocking HTTP (wasmtime from Go, Python, Rust, .NET, the

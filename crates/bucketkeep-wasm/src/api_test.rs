@@ -402,3 +402,25 @@ fn round_trips_http_messages_when_host_bridge_encodes_them() {
     );
     assert!(matches!(failed, Err(bucketkeep::Error::Transport(_))));
 }
+
+fn remote_prepare(insecure: &str) -> String {
+    format!(
+        r#"{{"config":{{"client_id":"c","endpoint":"http://s3.example.com","bucket":"bkt","access_key_id":"ak","secret_access_key":"sk"{insecure}}},"now_ms":{T0},"request":{{"method":"GET","key":"k","query":[],"headers":[],"body_b64":""}}}}"#
+    )
+}
+
+#[test]
+fn refuses_prepare_when_plain_http_targets_remote_host() {
+    // Arrange
+    let (mut api, _) = api();
+    // Act
+    let refused = call(&mut api, "s3.prepare", &remote_prepare(""));
+    let allowed = call(
+        &mut api,
+        "s3.prepare",
+        &remote_prepare(r#","insecure_http":true"#),
+    );
+    // Assert
+    assert_eq!(err_kind(&refused), "invalid_input");
+    assert!(ok(&allowed).get("url").is_some());
+}
