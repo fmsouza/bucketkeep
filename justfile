@@ -19,10 +19,13 @@ fmt-check:
 
 lint:
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    cargo clippy -p bucketkeep --no-default-features --all-targets --locked -- -D warnings
     cargo clippy -p bucketkeep-wasm --target wasm32-unknown-unknown --locked -- -D warnings
 
 test:
     cargo test --workspace --all-features --locked
+    cargo test -p bucketkeep --no-default-features --locked
+    out=$(cargo tree -p bucketkeep --no-default-features -e normal --prefix none --locked); ! grep -E '^(ureq|rustls|ring) ' <<<"$out"
 
 # Build the WASM module and run the Node harness against it.
 wasm:
