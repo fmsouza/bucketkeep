@@ -5,8 +5,8 @@ use super::*;
 use crate::http::Method;
 use crate::s3::{Config, Credentials, S3Client};
 use crate::sync::{
-    CompactOptions, EncryptionKey, MAX_FUTURE_MS, MemoryStateStore, Policy, PutOptions, Replica,
-    ReplicaOptions,
+    Change, ChangeKind, CompactOptions, EncryptionKey, MAX_FUTURE_MS, MemoryStateStore, Origin,
+    Policy, PutOptions, Replica, ReplicaOptions, StateStore,
 };
 use crate::testing::MemoryS3;
 use crate::time::FixedClock;
@@ -738,4 +738,183 @@ fn writes_commits_that_older_readers_would_refuse_only_when_origins_differ() {
     assert_eq!(texts.len(), 2);
     assert!(!texts[0].contains("\"imported\""));
     assert!(texts[1].contains("\"imported\":true"));
+}
+
+/// Counts the whole-state saves and appended records a replica makes.
+#[derive(Clone, Default)]
+struct CountingStore {
+    inner: MemoryStateStore,
+    log: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    saves: Arc<std::sync::Mutex<usize>>,
+    appends: Arc<std::sync::Mutex<usize>>,
+}
+
+impl StateStore for CountingStore {
+    fn load(&mut self) -> Result<Option<Vec<u8>>> {
+        self.inner.load()
+    }
+
+    fn save(&mut self, bytes: &[u8]) -> Result<()> {
+        *self.saves.lock().unwrap() += 1;
+        self.log.lock().unwrap().clear();
+        self.inner.save(bytes)
+    }
+
+    fn append(&mut self, record: &[u8]) -> Result<bool> {
+        *self.appends.lock().unwrap() += 1;
+        self.log.lock().unwrap().push(record.to_vec());
+        Ok(true)
+    }
+
+    fn load_appended(&mut self) -> Result<Vec<Vec<u8>>> {
+        Ok(self.log.lock().unwrap().clone())
+    }
+}
+
+type CountedRep = Replica<MemoryS3, CountingStore>;
+
+fn open_counting(net: &Net, id: &str) -> (CountedRep, CountingStore) {
+    let store = CountingStore::default();
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "sk"),
+    )
+    .unwrap();
+    let r = Replica::open(
+        S3Client::with_clock(config, net.server.clone(), net.clock.clone()),
+        ReplicaOptions::default(),
+        store.clone(),
+    )
+    .unwrap();
+    (r, store)
+}
+
+fn seen_changes(changes: &[Change]) -> Vec<(String, String, u64, Origin)> {
+    let mut v: Vec<_> = changes
+        .iter()
+        .map(|c| {
+            (
+                c.path.to_string(),
+                c.client.as_str().to_string(),
+                c.hlc.physical_ms,
+                c.origin,
+            )
+        })
+        .collect();
+    v.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
+    v
+}
+
+#[test]
+fn reports_imported_changes_as_local_with_the_original_client_when_importing() {
+    // Arrange
+    let net = net();
+    let mut importer = open(&net, "importer");
+    let start = importer.change_cursor();
+    let entries = vec![
+        file("a.txt", "one", "phone", 1),
+        file("b.txt", "two", "laptop", 2),
+    ];
+    // Act
+    importer.import("first", entries.into_iter()).unwrap();
+    let (changes, _) = importer.changes_since(&start).unwrap();
+    // Assert
+    assert_eq!(
+        seen_changes(&changes),
+        [
+            (
+                "a.txt".to_string(),
+                "phone".to_string(),
+                t(1),
+                Origin::Local
+            ),
+            (
+                "b.txt".to_string(),
+                "laptop".to_string(),
+                t(2),
+                Origin::Local
+            ),
+        ]
+    );
+    assert!(changes.iter().all(|c| c.kind == ChangeKind::Added));
+}
+
+#[test]
+fn reports_imported_changes_as_remote_with_the_original_client_when_another_replica_pulls() {
+    // Arrange
+    let net = net();
+    let mut importer = open(&net, "importer");
+    let mut other = open(&net, "other");
+    let start = other.change_cursor();
+    importer
+        .import(
+            "first",
+            vec![
+                file("a.txt", "one", "phone", 1),
+                file("b.txt", "two", "laptop", 2),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+    // Act
+    let report = other.sync().unwrap();
+    let (feed, _) = other.changes_since(&start).unwrap();
+    // Assert
+    let want = [
+        (
+            "a.txt".to_string(),
+            "phone".to_string(),
+            t(1),
+            Origin::Remote,
+        ),
+        (
+            "b.txt".to_string(),
+            "laptop".to_string(),
+            t(2),
+            Origin::Remote,
+        ),
+    ];
+    assert_eq!(seen_changes(&report.changes), want);
+    assert_eq!(seen_changes(&feed), want);
+}
+
+#[test]
+fn adds_no_feed_entries_when_an_import_runs_again() {
+    // Arrange
+    let net = net();
+    let mut importer = open(&net, "importer");
+    importer
+        .import("first", by_time(three_devices()).into_iter())
+        .unwrap();
+    let cursor = importer.change_cursor();
+    // Act
+    let again = importer
+        .import("second", by_time(three_devices()).into_iter())
+        .unwrap();
+    // Assert
+    assert_eq!(again.imported, 0);
+    let (changes, next) = importer.changes_since(&cursor).unwrap();
+    assert_eq!(changes, Vec::new());
+    assert_eq!(next, cursor);
+}
+
+#[test]
+fn saves_no_whole_state_per_entry_when_importing_many_entries() {
+    // Arrange
+    let net = net();
+    let (mut importer, store) = open_counting(&net, "importer");
+    let entries: Vec<_> = (0..20)
+        .map(|i| file(&format!("f{i}.txt"), "x", "phone", i + 1))
+        .collect();
+    let saves_before = *store.saves.lock().unwrap();
+    let appends_before = *store.appends.lock().unwrap();
+    // Act
+    importer.import("first", entries.into_iter()).unwrap();
+    // Assert
+    let saves = *store.saves.lock().unwrap() - saves_before;
+    let appends = *store.appends.lock().unwrap() - appends_before;
+    assert_eq!(saves, 0, "no whole-state save per entry");
+    assert!(appends < 10, "{appends} appends for 20 entries");
 }
