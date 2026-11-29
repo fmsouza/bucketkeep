@@ -645,3 +645,13 @@ fn records_requests_when_traffic_flows() {
     assert_eq!(seen[0].method, Method::Put);
     assert_eq!(seen[0].path, "/b/k");
 }
+
+#[test]
+fn serves_object_when_inserted_directly() {
+    // Arrange
+    let server = server();
+    // Act
+    server.insert("b", "direct", b"raw".to_vec());
+    // Assert
+    assert_eq!(server.object("b", "direct").as_deref(), Some(&b"raw"[..]));
+}

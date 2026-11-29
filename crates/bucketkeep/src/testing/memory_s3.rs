@@ -348,6 +348,24 @@ impl MemoryS3 {
         }
     }
 
+    /// Write an object directly (no request), as a new latest version.
+    pub fn insert(&self, bucket: &str, key: &str, data: Vec<u8>) {
+        let now = self.clock.now_ms();
+        if let Some(b) = self.lock().buckets.get_mut(bucket) {
+            let o = Object {
+                etag: etag_of(&data),
+                data,
+                content_type: None,
+                meta: Vec::new(),
+                last_modified: now,
+                version_id: None,
+                tags: Vec::new(),
+                delete_marker: false,
+            };
+            b.objects.insert(key.to_string(), vec![o]);
+        }
+    }
+
     /// Remove an object directly (no request, no delete marker).
     pub fn remove(&self, bucket: &str, key: &str) {
         if let Some(b) = self.lock().buckets.get_mut(bucket) {

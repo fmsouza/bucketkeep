@@ -1,0 +1,1067 @@
+//! A replica: a local view of the bucket's revisions that reads, writes and syncs.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::crypto::sha256;
+use crate::encoding::hex;
+use crate::http::Transport;
+use crate::json::{self, Value};
+use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
+use crate::{Error, Result};
+
+use super::conflict::{self, Policy, Resolution};
+use super::fold::{Conflict, State, equivalent};
+use super::record::is_hash;
+use super::{
+    ChunkParams, ClientId, Commit, Hlc, Kind, LogicalPath, MAX_REVISIONS_PER_COMMIT, RevId,
+    Revision, StateStore,
+};
+
+/// Layout version this engine writes and reads.
+pub const LAYOUT_FORMAT: u64 = 1;
+const STATE_FORMAT: u64 = 1;
+
+/// How a replica behaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaOptions {
+    /// Namespace inside the bucket (`""` for the bucket root).
+    pub prefix: String,
+    /// How conflicts are settled.
+    pub policy: Policy,
+    /// Whether an edit beats a concurrent delete.
+    pub prefer_edit: bool,
+    /// Content up to this many bytes is stored in the journal record itself.
+    pub inline_max: usize,
+    /// Chunk sizes for larger content.
+    pub chunk_params: ChunkParams,
+}
+
+impl Default for ReplicaOptions {
+    fn default() -> Self {
+        Self {
+            prefix: String::new(),
+            policy: Policy::LastWriterWins,
+            prefer_edit: true,
+            inline_max: 4096,
+            chunk_params: ChunkParams::default(),
+        }
+    }
+}
+
+/// Attributes stored with a write.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PutOptions {
+    /// Modification time (defaults to the write's clock).
+    pub mtime_ms: Option<u64>,
+    /// Unix permission bits.
+    pub mode: Option<u32>,
+    /// App metadata.
+    pub meta: Vec<(String, String)>,
+}
+
+/// How [`Replica::resolve`] settles a conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Choice {
+    /// Keep this head's content.
+    Keep(RevId),
+    /// Replace with new content.
+    Write(Vec<u8>),
+    /// Keep the last writer at the path and the others as conflict copies.
+    KeepBoth,
+}
+
+/// A path as it currently shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Path.
+    pub path: LogicalPath,
+    /// File, directory or symlink.
+    pub kind: Kind,
+    /// Size in bytes.
+    pub size: u64,
+    /// Modification time.
+    pub mtime_ms: u64,
+    /// Unix permission bits.
+    pub mode: Option<u32>,
+    /// Symlink target.
+    pub target: Option<String>,
+    /// App metadata.
+    pub meta: Vec<(String, String)>,
+    /// The revision showing.
+    pub rev: RevId,
+    /// Content hash.
+    pub content_hash: Option<String>,
+    /// Where it was renamed from.
+    pub moved_from: Option<LogicalPath>,
+    /// Whether the path has an open conflict.
+    pub conflicted: bool,
+}
+
+/// What a pull, push or sync did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Commits read.
+    pub pulled: usize,
+    /// Commits written.
+    pub pushed: usize,
+    /// Conflicts settled by the policy.
+    pub conflicts_resolved: usize,
+    /// Conflicts left for the app.
+    pub conflicts_open: usize,
+    /// Clients whose clocks are more than a day ahead of the server (not followed).
+    pub skewed: Vec<ClientId>,
+    /// `(client, seq)` journal entries that were missing or unreadable (retried next pull).
+    pub gaps: Vec<(ClientId, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Outbox {
+    seq: u64,
+    body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Local {
+    hlc: Hlc,
+    next_seq: u64,
+    next_rev: u64,
+    cursors: BTreeMap<ClientId, u64>,
+    pending: Vec<Revision>,
+    outbox: Option<Outbox>,
+    conditional: Option<bool>,
+    adopted: bool,
+}
+
+impl Default for Local {
+    fn default() -> Self {
+        Self {
+            hlc: Hlc::ZERO,
+            next_seq: 1,
+            next_rev: 1,
+            cursors: BTreeMap::new(),
+            pending: Vec::new(),
+            outbox: None,
+            conditional: None,
+            adopted: false,
+        }
+    }
+}
+
+/// A replica of one namespace in one bucket.
+pub struct Replica<T: Transport, S: StateStore> {
+    s3: S3Client<T>,
+    store: S,
+    opts: ReplicaOptions,
+    client: ClientId,
+    root: String,
+    local: Local,
+    state: State,
+}
+
+impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Replica")
+            .field("client", &self.client)
+            .field("root", &self.root)
+            .field("revisions", &self.state.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn sha_hex(data: &[u8]) -> String {
+    hex::encode(&sha256(data))
+}
+
+fn validate_prefix(prefix: &str) -> Result<()> {
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    LogicalPath::new(prefix).map(|_| ())
+}
+
+fn get_u64(v: &Value, k: &str) -> Result<u64> {
+    v.get(k)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::State(format!("state field `{k}` is missing")))
+}
+
+impl Local {
+    fn to_json(&self, client: &ClientId, prefix: &str, state: &State) -> String {
+        Value::object([
+            ("v", Value::from(STATE_FORMAT)),
+            ("client", Value::from(client.as_str())),
+            ("prefix", Value::from(prefix)),
+            ("hlc", Value::from(self.hlc.encode())),
+            ("next_seq", Value::from(self.next_seq)),
+            ("next_rev", Value::from(self.next_rev)),
+            (
+                "cursors",
+                Value::object(
+                    self.cursors
+                        .iter()
+                        .map(|(c, s)| (c.to_string(), Value::from(*s))),
+                ),
+            ),
+            (
+                "pending",
+                Value::Array(self.pending.iter().map(Revision::to_value).collect()),
+            ),
+            (
+                "outbox",
+                self.outbox.as_ref().map_or(Value::Null, |o| {
+                    Value::object([
+                        ("seq", Value::from(o.seq)),
+                        ("body", Value::from(o.body.as_str())),
+                    ])
+                }),
+            ),
+            (
+                "conditional",
+                self.conditional.map_or(Value::Null, Value::from),
+            ),
+            ("adopted", Value::from(self.adopted)),
+            (
+                "revisions",
+                Value::Array(state.revisions().map(Revision::to_value).collect()),
+            ),
+        ])
+        .to_json()
+    }
+
+    fn from_json(text: &str, client: &ClientId, prefix: &str) -> Result<(Self, State)> {
+        let v = json::parse(text)?;
+        if v.get("v").and_then(Value::as_u64) != Some(STATE_FORMAT) {
+            return Err(Error::State("unsupported state format".into()));
+        }
+        if v.get("client").and_then(Value::as_str) != Some(client.as_str())
+            || v.get("prefix").and_then(Value::as_str) != Some(prefix)
+        {
+            return Err(Error::State(
+                "the state belongs to another client or namespace".into(),
+            ));
+        }
+        let revs = |k: &str| -> Result<Vec<Revision>> {
+            v.get(k)
+                .and_then(Value::as_array)
+                .ok_or_else(|| Error::State(format!("state field `{k}` is missing")))?
+                .iter()
+                .map(Revision::from_value)
+                .collect()
+        };
+        let mut state = State::default();
+        for r in revs("revisions")? {
+            state.insert(r);
+        }
+        let mut cursors = BTreeMap::new();
+        for (c, s) in v.get("cursors").and_then(Value::as_object).unwrap_or(&[]) {
+            let seq = s
+                .as_u64()
+                .ok_or_else(|| Error::State("bad cursor".into()))?;
+            cursors.insert(ClientId::new(c)?, seq);
+        }
+        let outbox = match v.get("outbox") {
+            None | Some(Value::Null) => None,
+            Some(o) => Some(Outbox {
+                seq: get_u64(o, "seq")?,
+                body: o
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| Error::State("bad outbox".into()))?
+                    .to_string(),
+            }),
+        };
+        let local = Self {
+            hlc: Hlc::decode(v.get("hlc").and_then(Value::as_str).unwrap_or(""))?,
+            next_seq: get_u64(&v, "next_seq")?,
+            next_rev: get_u64(&v, "next_rev")?,
+            cursors,
+            pending: revs("pending")?,
+            outbox,
+            conditional: v.get("conditional").and_then(Value::as_bool),
+            adopted: v.get("adopted").and_then(Value::as_bool).unwrap_or(false),
+        };
+        Ok((local, state))
+    }
+}
+
+fn format_doc() -> String {
+    Value::object([
+        ("format", Value::from(LAYOUT_FORMAT)),
+        ("engine", Value::from("bucketkeep")),
+    ])
+    .to_json()
+}
+
+fn seq_of(key: &str) -> Option<u64> {
+    let name = key.rsplit('/').next()?.strip_suffix(".json")?;
+    if name.len() == 16 && name.bytes().all(|b| b.is_ascii_digit()) {
+        name.parse().ok()
+    } else {
+        None
+    }
+}
+
+impl<T: Transport, S: StateStore> Replica<T, S> {
+    /// Open a replica: load local state, check the bucket layout, probe store capabilities.
+    pub fn open(s3: S3Client<T>, opts: ReplicaOptions, mut store: S) -> Result<Self> {
+        validate_prefix(&opts.prefix)?;
+        let client = ClientId::new(s3.config().client_id())?;
+        let root = if opts.prefix.is_empty() {
+            ".bucketkeep/".to_string()
+        } else {
+            format!("{}/.bucketkeep/", opts.prefix)
+        };
+        let (local, state) = match store.load()? {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| Error::State("state is not UTF-8".into()))?;
+                Local::from_json(&text, &client, &opts.prefix)?
+            }
+            None => (Local::default(), State::default()),
+        };
+        let mut r = Self {
+            s3,
+            store,
+            opts,
+            client,
+            root,
+            local,
+            state,
+        };
+        r.check_format()?;
+        if r.local.conditional.is_none() {
+            r.local.conditional = Some(r.probe_conditional()?);
+        }
+        if !r.local.adopted {
+            // Continue our own journal before writing anything: a replica whose state was lost
+            // must not reuse sequence numbers or revision ids.
+            let own = r.client.clone();
+            r.pull_client(&own, &mut SyncReport::default())?;
+            r.local.adopted = true;
+        }
+        r.save()?;
+        Ok(r)
+    }
+
+    /// This replica's client id.
+    pub fn client_id(&self) -> &ClientId {
+        &self.client
+    }
+
+    /// The options.
+    pub fn options(&self) -> &ReplicaOptions {
+        &self.opts
+    }
+
+    /// The S3 client.
+    pub fn s3(&mut self) -> &mut S3Client<T> {
+        &mut self.s3
+    }
+
+    /// The folded state.
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let text = self
+            .local
+            .to_json(&self.client, &self.opts.prefix, &self.state);
+        self.store.save(text.as_bytes())
+    }
+
+    pub(crate) fn key(&self, rest: &str) -> String {
+        format!("{}{rest}", self.root)
+    }
+
+    fn journal_key(&self, client: &ClientId, seq: u64) -> String {
+        self.key(&format!("journal/{client}/{seq:016}.json"))
+    }
+
+    fn blob_key(&self, hash: &str) -> String {
+        self.key(&format!("blobs/{}/{hash}", &hash[..2]))
+    }
+
+    fn conditional(&self) -> bool {
+        self.local.conditional.unwrap_or(false)
+    }
+
+    fn check_format(&mut self) -> Result<()> {
+        let key = self.key("format.json");
+        let body = match self.s3.get_object(GetObject::new(key.as_str())) {
+            Ok(out) => out.body,
+            Err(Error::NotFound(_)) => {
+                let mut put = PutObject::new(key.as_str(), format_doc().into_bytes());
+                put.if_none_match = Some("*".into());
+                put.content_type = Some("application/json".into());
+                match self.s3.put_object(put) {
+                    Ok(_) | Err(Error::Precondition) => {}
+                    Err(e) => return Err(e),
+                }
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let doc = String::from_utf8(body)
+            .ok()
+            .and_then(|t| json::parse(&t).ok())
+            .ok_or_else(|| Error::Unsupported("format.json is unreadable".into()))?;
+        match doc.get("format").and_then(Value::as_u64) {
+            Some(LAYOUT_FORMAT) => Ok(()),
+            Some(n) => Err(Error::Unsupported(format!(
+                "bucket layout {n} is newer than this engine ({LAYOUT_FORMAT})"
+            ))),
+            None => Err(Error::Unsupported("format.json has no format".into())),
+        }
+    }
+
+    /// Whether the store honours `If-None-Match: *` (a second conditional create must fail).
+    fn probe_conditional(&mut self) -> Result<bool> {
+        let key = self.key(&format!("probe/{}", self.client));
+        for _ in 0..2 {
+            let mut put = PutObject::new(key.as_str(), b"probe".to_vec());
+            put.if_none_match = Some("*".into());
+            match self.s3.put_object(put) {
+                Ok(_) => {}
+                Err(Error::Precondition) => return Ok(true),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.s3
+            .clock()
+            .now_ms()
+            .max(self.s3.server_time_ms().unwrap_or(0))
+    }
+
+    fn next_rev(&mut self) -> (RevId, Hlc) {
+        self.local.hlc = self.local.hlc.tick(self.now_ms());
+        let id = RevId::new(self.local.hlc, &self.client, self.local.next_rev);
+        self.local.next_rev += 1;
+        (id, self.local.hlc)
+    }
+
+    fn head_ids(&self, path: &LogicalPath) -> Vec<RevId> {
+        self.state
+            .heads(path)
+            .iter()
+            .map(|r| r.rev.clone())
+            .collect()
+    }
+
+    /// A new revision at `path` carrying `template`'s content and attributes.
+    fn derive(&mut self, path: &LogicalPath, template: &Revision, parents: Vec<RevId>) -> Revision {
+        let (rev, hlc) = self.next_rev();
+        Revision {
+            rev,
+            path: path.clone(),
+            parents,
+            kind: template.kind,
+            size: template.size,
+            chunks: template.chunks.clone(),
+            inline: template.inline.clone(),
+            content_hash: template.content_hash.clone(),
+            mtime_ms: template.mtime_ms,
+            mode: template.mode,
+            target: template.target.clone(),
+            meta: template.meta.clone(),
+            moved_from: None,
+            client: self.client.clone(),
+            hlc,
+        }
+    }
+
+    fn blank(&mut self, path: &LogicalPath, kind: Kind, opts: &PutOptions) -> Revision {
+        let (rev, hlc) = self.next_rev();
+        Revision {
+            rev,
+            path: path.clone(),
+            parents: self.head_ids(path),
+            kind,
+            size: 0,
+            chunks: Vec::new(),
+            inline: None,
+            content_hash: None,
+            mtime_ms: opts.mtime_ms.unwrap_or(hlc.physical_ms),
+            mode: opts.mode,
+            target: None,
+            meta: opts.meta.clone(),
+            moved_from: None,
+            client: self.client.clone(),
+            hlc,
+        }
+    }
+
+    fn stage(&mut self, revisions: Vec<Revision>) -> Result<()> {
+        for r in revisions {
+            self.state.insert(r.clone());
+            self.local.pending.push(r);
+        }
+        self.save()
+    }
+
+    fn upload_blob(&mut self, hash: &str, data: &[u8]) -> Result<()> {
+        let key = self.blob_key(hash);
+        if self.s3.head_object(&key)?.is_some() {
+            return Ok(());
+        }
+        let mut put = PutObject::new(key, data.to_vec());
+        if self.conditional() {
+            put.if_none_match = Some("*".into());
+        }
+        match self.s3.put_object(put) {
+            Ok(_) | Err(Error::Precondition) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Store content (inline or as blobs) on `r`.
+    fn attach_content(&mut self, r: &mut Revision, data: &[u8]) -> Result<()> {
+        r.size = data.len() as u64;
+        r.content_hash = Some(sha_hex(data));
+        if data.len() <= self.opts.inline_max {
+            r.inline = Some(data.to_vec());
+            return Ok(());
+        }
+        for range in super::chunker::chunks(data, self.opts.chunk_params)? {
+            let chunk = &data[range];
+            let hash = sha_hex(chunk);
+            self.upload_blob(&hash, chunk)?;
+            r.chunks.push(hash);
+        }
+        Ok(())
+    }
+
+    fn content_of(&mut self, r: &Revision) -> Result<Vec<u8>> {
+        let data = match &r.inline {
+            Some(d) => d.clone(),
+            None => {
+                let mut out = Vec::with_capacity(usize::try_from(r.size).unwrap_or(0));
+                for hash in r.chunks.clone() {
+                    if !is_hash(&hash) {
+                        return Err(Error::Integrity(format!("bad chunk id `{hash}`")));
+                    }
+                    let key = self.blob_key(&hash);
+                    let body = match self.s3.get_object(GetObject::new(key)) {
+                        Ok(o) => o.body,
+                        Err(Error::NotFound(_)) => {
+                            return Err(Error::Integrity(format!("chunk {hash} is missing")));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if sha_hex(&body) != hash {
+                        return Err(Error::Integrity(format!(
+                            "chunk {hash} does not match its hash"
+                        )));
+                    }
+                    out.extend_from_slice(&body);
+                }
+                out
+            }
+        };
+        if data.len() as u64 != r.size
+            || r.content_hash
+                .as_deref()
+                .is_some_and(|h| h != sha_hex(&data))
+        {
+            return Err(Error::Integrity(format!(
+                "content of {} does not match its record",
+                r.path
+            )));
+        }
+        Ok(data)
+    }
+
+    fn live(&self, path: &LogicalPath) -> Option<&Revision> {
+        self.state
+            .current_with(path, self.opts.prefer_edit)
+            .filter(|r| r.kind != Kind::Tombstone)
+    }
+
+    /// Write a file.
+    pub fn put(&mut self, path: &str, data: &[u8], opts: PutOptions) -> Result<RevId> {
+        let path = LogicalPath::new(path)?;
+        let mut r = self.blank(&path, Kind::File, &opts);
+        self.attach_content(&mut r, data)?;
+        let id = r.rev.clone();
+        self.stage(vec![r])?;
+        Ok(id)
+    }
+
+    /// Record a directory.
+    pub fn put_dir(&mut self, path: &str, opts: PutOptions) -> Result<RevId> {
+        let path = LogicalPath::new(path)?;
+        let r = self.blank(&path, Kind::Dir, &opts);
+        let id = r.rev.clone();
+        self.stage(vec![r])?;
+        Ok(id)
+    }
+
+    /// Record a symbolic link.
+    pub fn put_symlink(&mut self, path: &str, target: &str, opts: PutOptions) -> Result<RevId> {
+        let path = LogicalPath::new(path)?;
+        if target.is_empty() || target.contains('\0') || target.len() > 4096 {
+            return Err(Error::invalid(
+                "symlink target",
+                "must be 1-4096 bytes without NUL",
+            ));
+        }
+        let mut r = self.blank(&path, Kind::Symlink, &opts);
+        r.target = Some(target.to_string());
+        let id = r.rev.clone();
+        self.stage(vec![r])?;
+        Ok(id)
+    }
+
+    /// A file's content.
+    pub fn get(&mut self, path: &str) -> Result<Vec<u8>> {
+        let path = LogicalPath::new(path)?;
+        let r = self
+            .live(&path)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(path.to_string()))?;
+        if r.kind != Kind::File {
+            return Err(Error::invalid("path", format!("`{path}` is not a file")));
+        }
+        self.content_of(&r)
+    }
+
+    /// The content of any revision.
+    pub fn get_revision(&mut self, rev: &RevId) -> Result<Vec<u8>> {
+        let r = self
+            .state
+            .get(rev)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(rev.to_string()))?;
+        self.content_of(&r)
+    }
+
+    fn entry(&self, r: &Revision, conflicted: &BTreeSet<LogicalPath>) -> Entry {
+        Entry {
+            path: r.path.clone(),
+            kind: r.kind,
+            size: r.size,
+            mtime_ms: r.mtime_ms,
+            mode: r.mode,
+            target: r.target.clone(),
+            meta: r.meta.clone(),
+            rev: r.rev.clone(),
+            content_hash: r.content_hash.clone(),
+            moved_from: r.moved_from.clone(),
+            conflicted: conflicted.contains(&r.path),
+        }
+    }
+
+    fn conflicted_paths(&self) -> BTreeSet<LogicalPath> {
+        self.conflicts().into_iter().map(|c| c.path).collect()
+    }
+
+    /// A path's current entry, if it exists.
+    pub fn stat(&self, path: &str) -> Option<Entry> {
+        let path = LogicalPath::new(path).ok()?;
+        let r = self.live(&path)?;
+        Some(self.entry(r, &self.conflicted_paths()))
+    }
+
+    /// Entries at or under `prefix` (`""` for all), by path.
+    pub fn list(&self, prefix: &str) -> Vec<Entry> {
+        let dir = if prefix.is_empty() {
+            None
+        } else {
+            match LogicalPath::new(prefix) {
+                Ok(p) => Some(p),
+                Err(_) => return Vec::new(),
+            }
+        };
+        let conflicted = self.conflicted_paths();
+        self.state
+            .paths()
+            .filter(|p| dir.as_ref().is_none_or(|d| *p == d || p.is_inside(d)))
+            .filter_map(|p| self.live(p))
+            .map(|r| self.entry(r, &conflicted))
+            .collect()
+    }
+
+    fn live_under(&self, path: &LogicalPath) -> Vec<Revision> {
+        self.state
+            .paths()
+            .filter(|p| *p == path || p.is_inside(path))
+            .filter_map(|p| self.live(p).cloned())
+            .collect()
+    }
+
+    /// Delete a path (and, for a directory, everything under it).
+    pub fn delete(&mut self, path: &str) -> Result<()> {
+        let path = LogicalPath::new(path)?;
+        let doomed = self.live_under(&path);
+        if doomed.is_empty() {
+            return Err(Error::NotFound(path.to_string()));
+        }
+        let mut out = Vec::new();
+        for r in doomed {
+            out.push(self.blank(&r.path, Kind::Tombstone, &PutOptions::default()));
+        }
+        self.stage(out)
+    }
+
+    /// Rename a path (and everything under it), reusing the stored content.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
+        let from = LogicalPath::new(from)?;
+        let to = LogicalPath::new(to)?;
+        if to == from || to.is_inside(&from) {
+            return Err(Error::invalid("rename", "cannot move a path into itself"));
+        }
+        let moving = self.live_under(&from);
+        if moving.is_empty() {
+            return Err(Error::NotFound(from.to_string()));
+        }
+        let mut out = Vec::new();
+        for r in moving {
+            let rest = &r.path.as_str()[from.as_str().len()..];
+            let dest = LogicalPath::new(&format!("{to}{rest}"))?;
+            let parents = self.head_ids(&dest);
+            let mut moved = self.derive(&dest, &r, parents);
+            moved.moved_from = Some(r.path.clone());
+            out.push(moved);
+            out.push(self.blank(&r.path, Kind::Tombstone, &PutOptions::default()));
+        }
+        self.stage(out)
+    }
+
+    /// Every revision of a path, newest first.
+    pub fn history(&self, path: &str) -> Result<Vec<Revision>> {
+        let path = LogicalPath::new(path)?;
+        Ok(self.state.history(&path).into_iter().cloned().collect())
+    }
+
+    /// Write `rev`'s content back at `path` as a new revision.
+    pub fn restore(&mut self, path: &str, rev: &RevId) -> Result<RevId> {
+        let path = LogicalPath::new(path)?;
+        let old = self
+            .state
+            .get(rev)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(rev.to_string()))?;
+        if old.kind == Kind::Tombstone {
+            return Err(Error::invalid("restore", "that revision is a delete"));
+        }
+        let parents = self.head_ids(&path);
+        let r = self.derive(&path, &old, parents);
+        let id = r.rev.clone();
+        self.stage(vec![r])?;
+        Ok(id)
+    }
+
+    /// Open conflicts (always empty under last-writer-wins, which settles them on read).
+    pub fn conflicts(&self) -> Vec<Conflict> {
+        match self.opts.policy {
+            Policy::LastWriterWins => Vec::new(),
+            _ => self.state.conflicts(),
+        }
+    }
+
+    fn apply_resolution(&mut self, res: &Resolution) -> Result<()> {
+        let mut out = Vec::new();
+        for (loser, copy_path) in &res.copies {
+            let Some(template) = self.state.get(loser).cloned() else {
+                continue;
+            };
+            let parents = self.head_ids(copy_path);
+            out.push(self.derive(copy_path, &template, parents));
+        }
+        if res.write_merge {
+            let winner = self
+                .state
+                .get(&res.winner)
+                .cloned()
+                .ok_or_else(|| Error::NotFound(res.winner.to_string()))?;
+            out.push(self.derive(&res.path, &winner, res.parents.clone()));
+        }
+        self.stage(out)
+    }
+
+    /// Settle the conflict at `path`.
+    pub fn resolve(&mut self, path: &str, choice: Choice) -> Result<()> {
+        let path = LogicalPath::new(path)?;
+        let conflict = self
+            .state
+            .conflicts()
+            .into_iter()
+            .find(|c| c.path == path)
+            .ok_or_else(|| Error::invalid("resolve", format!("`{path}` has no conflict")))?;
+        match choice {
+            Choice::Keep(rev) => {
+                if !conflict.heads.contains(&rev) {
+                    return Err(Error::invalid(
+                        "resolve",
+                        "that revision is not a head of the path",
+                    ));
+                }
+                let res = Resolution {
+                    path,
+                    winner: rev,
+                    parents: conflict.heads,
+                    copies: Vec::new(),
+                    write_merge: true,
+                };
+                self.apply_resolution(&res)
+            }
+            Choice::Write(data) => {
+                let mut r = self.blank(&path, Kind::File, &PutOptions::default());
+                self.attach_content(&mut r, &data)?;
+                self.stage(vec![r])
+            }
+            Choice::KeepBoth => match conflict::plan(
+                &conflict,
+                &self.state,
+                Policy::KeepBoth,
+                self.opts.prefer_edit,
+            ) {
+                Some(res) => self.apply_resolution(&res),
+                None => Ok(()),
+            },
+        }
+    }
+
+    fn journal_clients(&mut self) -> Result<BTreeSet<ClientId>> {
+        let prefix = self.key("journal/");
+        let mut req = ListObjectsV2 {
+            prefix: prefix.clone(),
+            delimiter: Some("/".into()),
+            ..ListObjectsV2::default()
+        };
+        let mut out = BTreeSet::new();
+        out.insert(self.client.clone());
+        loop {
+            let page = self.s3.list_objects_v2(&req)?;
+            for p in page.common_prefixes {
+                if let Some(id) = p.strip_prefix(&prefix).and_then(|r| r.strip_suffix('/'))
+                    && let Ok(c) = ClientId::new(id)
+                {
+                    out.insert(c);
+                }
+            }
+            match page.next_continuation_token {
+                Some(t) if page.is_truncated => req.continuation_token = Some(t),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    fn read_journal(&mut self, key: &str) -> Result<Option<String>> {
+        match self.s3.get_object(GetObject::new(key)) {
+            Ok(o) => Ok(String::from_utf8(o.body).ok()),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pull_client(&mut self, c: &ClientId, report: &mut SyncReport) -> Result<()> {
+        let mut cursor = self.local.cursors.get(c).copied().unwrap_or(0);
+        let start = (cursor > 0).then(|| self.journal_key(c, cursor));
+        let keys = self
+            .s3
+            .list_all(&self.key(&format!("journal/{c}/")), start.as_deref())?;
+        let own = *c == self.client;
+        for key in keys.into_iter().map(|o| o.key) {
+            let Some(seq) = seq_of(&key) else { continue };
+            if seq <= cursor {
+                continue;
+            }
+            if seq != cursor + 1 {
+                report.gaps.push((c.clone(), cursor + 1));
+                break;
+            }
+            let Some(body) = self.read_journal(&key)? else {
+                report.gaps.push((c.clone(), seq));
+                break;
+            };
+            if own {
+                if let Some(ob) = &self.local.outbox
+                    && ob.seq == seq
+                {
+                    if ob.body != body {
+                        return Err(Error::ClientIdClash(format!(
+                            "{key} was written by another machine"
+                        )));
+                    }
+                    self.local.outbox = None;
+                    self.local.next_seq = seq + 1;
+                    cursor = seq;
+                    continue;
+                }
+                if self.local.adopted && seq >= self.local.next_seq {
+                    return Err(Error::ClientIdClash(format!(
+                        "{key} was written by another machine"
+                    )));
+                }
+            }
+            let commit = match Commit::from_json(&body) {
+                Ok(cm) if cm.client == *c && cm.seq == seq => cm,
+                _ => {
+                    report.gaps.push((c.clone(), seq));
+                    break;
+                }
+            };
+            self.observe(&commit, report);
+            if own {
+                self.local.next_seq = self.local.next_seq.max(seq + 1);
+                for r in &commit.revisions {
+                    if let Ok((_, _, n)) = r.rev.parts() {
+                        self.local.next_rev = self.local.next_rev.max(n + 1);
+                    }
+                }
+            }
+            self.state.apply(&commit);
+            cursor = seq;
+            report.pulled += 1;
+        }
+        self.local.cursors.insert(c.clone(), cursor);
+        Ok(())
+    }
+
+    fn observe(&mut self, commit: &Commit, report: &mut SyncReport) {
+        let now = self.now_ms();
+        let server = self.s3.server_time_ms().unwrap_or(now);
+        if commit.hlc.is_too_far_ahead_of(server) {
+            if !report.skewed.contains(&commit.client) {
+                report.skewed.push(commit.client.clone());
+            }
+        } else {
+            self.local.hlc = self.local.hlc.observe(commit.hlc, now);
+        }
+    }
+
+    fn settle(&mut self, report: &mut SyncReport) -> Result<()> {
+        let conflicts = self.state.conflicts();
+        match self.opts.policy {
+            Policy::Manual => report.conflicts_open = conflicts.len(),
+            Policy::LastWriterWins => report.conflicts_resolved = conflicts.len(),
+            Policy::KeepBoth => {
+                for c in conflicts {
+                    if let Some(res) =
+                        conflict::plan(&c, &self.state, Policy::KeepBoth, self.opts.prefer_edit)
+                    {
+                        self.apply_resolution(&res)?;
+                        report.conflicts_resolved += 1;
+                    } else {
+                        report.conflicts_open += 1;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read every client's new journal entries, then settle conflicts per the policy (settling
+    /// writes are staged for the next push).
+    pub fn pull(&mut self) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        for c in self.journal_clients()? {
+            self.pull_client(&c, &mut report)?;
+        }
+        self.local.adopted = true;
+        self.settle(&mut report)?;
+        self.save()?;
+        Ok(report)
+    }
+
+    fn freeze(&mut self) -> Result<()> {
+        let take = self.local.pending.len().min(MAX_REVISIONS_PER_COMMIT);
+        let revisions: Vec<Revision> = self.local.pending.drain(..take).collect();
+        let hlc = revisions
+            .iter()
+            .map(|r| r.hlc)
+            .max()
+            .unwrap_or(self.local.hlc);
+        let commit = Commit {
+            client: self.client.clone(),
+            seq: self.local.next_seq,
+            hlc,
+            revisions,
+        };
+        self.local.outbox = Some(Outbox {
+            seq: commit.seq,
+            body: commit.to_json(),
+        });
+        self.save()
+    }
+
+    fn write_outbox(&mut self) -> Result<()> {
+        let Some(ob) = self.local.outbox.clone() else {
+            return Ok(());
+        };
+        let key = self.journal_key(&self.client.clone(), ob.seq);
+        let exists_with = |r: &mut Self| -> Result<Option<String>> { r.read_journal(&key) };
+        let mut written = false;
+        if !self.conditional()
+            && let Some(existing) = exists_with(self)?
+        {
+            if existing != ob.body {
+                return Err(Error::ClientIdClash(format!(
+                    "{key} was written by another machine"
+                )));
+            }
+            written = true;
+        }
+        if !written {
+            let mut put = PutObject::new(key.as_str(), ob.body.clone().into_bytes());
+            put.content_type = Some("application/json".into());
+            if self.conditional() {
+                put.if_none_match = Some("*".into());
+            }
+            match self.s3.put_object(put) {
+                Ok(_) => {}
+                Err(Error::Precondition) => {
+                    if exists_with(self)?.as_deref() != Some(ob.body.as_str()) {
+                        return Err(Error::ClientIdClash(format!(
+                            "{key} was written by another machine"
+                        )));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.local.outbox = None;
+        self.local.next_seq = ob.seq + 1;
+        self.local.cursors.insert(self.client.clone(), ob.seq);
+        self.save()
+    }
+
+    /// Pull, then write staged changes as journal commits.
+    pub fn push(&mut self) -> Result<SyncReport> {
+        let mut report = self.pull()?;
+        loop {
+            if self.local.outbox.is_none() {
+                if self.local.pending.is_empty() {
+                    return Ok(report);
+                }
+                self.freeze()?;
+            }
+            self.write_outbox()?;
+            report.pushed += 1;
+        }
+    }
+
+    /// Pull, settle and push.
+    pub fn sync(&mut self) -> Result<SyncReport> {
+        self.push()
+    }
+
+    /// Changes staged but not yet pushed.
+    pub fn pending(&self) -> usize {
+        self.local.pending.len() + usize::from(self.local.outbox.is_some())
+    }
+
+    /// Whether `a` and `b` would show the same thing.
+    pub fn same_content(a: &Revision, b: &Revision) -> bool {
+        equivalent(a, b)
+    }
+}
+
+#[cfg(test)]
+#[path = "replica_test.rs"]
+mod tests;

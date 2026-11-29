@@ -1,0 +1,746 @@
+use std::sync::Arc;
+
+use super::*;
+use crate::http::Method;
+use crate::s3::{Config, Credentials, S3Client};
+use crate::sync::{ChunkParams, MemoryStateStore, Policy};
+use crate::testing::{Fault, MemoryS3};
+use crate::time::FixedClock;
+
+const T0: u64 = 1_764_400_000_000;
+const DAY: u64 = 86_400_000;
+
+struct Net {
+    server: MemoryS3,
+    clock: Arc<FixedClock>,
+}
+
+fn net() -> Net {
+    let clock = Arc::new(FixedClock::new(T0));
+    let server = MemoryS3::new(clock.clone());
+    server.add_credentials("ak", "sk");
+    server.create_bucket("bkt");
+    Net { server, clock }
+}
+
+fn s3(net: &Net, id: &str, clock: Arc<FixedClock>) -> S3Client<MemoryS3> {
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "sk"),
+    )
+    .unwrap();
+    S3Client::with_clock(config, net.server.clone(), clock)
+}
+
+fn open_with(
+    net: &Net,
+    id: &str,
+    opts: ReplicaOptions,
+    store: MemoryStateStore,
+) -> Replica<MemoryS3, MemoryStateStore> {
+    Replica::open(s3(net, id, net.clock.clone()), opts, store).unwrap()
+}
+
+fn open(net: &Net, id: &str) -> Replica<MemoryS3, MemoryStateStore> {
+    open_with(net, id, ReplicaOptions::default(), MemoryStateStore::new())
+}
+
+fn with_policy(policy: Policy) -> ReplicaOptions {
+    ReplicaOptions {
+        policy,
+        ..ReplicaOptions::default()
+    }
+}
+
+fn small_chunks() -> ReplicaOptions {
+    ReplicaOptions {
+        inline_max: 16,
+        chunk_params: ChunkParams {
+            min: 64,
+            avg: 256,
+            max: 1024,
+        },
+        ..ReplicaOptions::default()
+    }
+}
+
+fn bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut g = crate::rand::SplitMix64::new(seed);
+    (0..len).map(|_| g.next_u64() as u8).collect()
+}
+
+fn keys_under(net: &Net, prefix: &str) -> Vec<String> {
+    net.server
+        .keys("bkt")
+        .into_iter()
+        .filter(|k| k.starts_with(prefix))
+        .collect()
+}
+
+fn blob_puts(net: &Net) -> usize {
+    net.server
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Put && r.path.contains("/.bucketkeep/blobs/"))
+        .count()
+}
+
+/// A and B share `p` = "base", then both edit it before syncing.
+fn concurrent_edits(
+    net: &Net,
+    a_opts: ReplicaOptions,
+    b_opts: ReplicaOptions,
+) -> (
+    Replica<MemoryS3, MemoryStateStore>,
+    Replica<MemoryS3, MemoryStateStore>,
+) {
+    let mut a = open_with(net, "a", a_opts, MemoryStateStore::new());
+    let mut b = open_with(net, "b", b_opts, MemoryStateStore::new());
+    a.put("p.txt", b"base", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    net.clock.advance(1_000);
+    a.put("p.txt", b"from a", PutOptions::default()).unwrap();
+    net.clock.advance(1_000);
+    b.put("p.txt", b"from b", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    (a, b)
+}
+
+#[test]
+fn shows_file_on_other_replica_when_both_sync() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    let mut b = open(&net, "b");
+    a.put("notes/a.md", b"hello", PutOptions::default())
+        .unwrap();
+    // Act
+    a.sync().unwrap();
+    let report = b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("notes/a.md").unwrap(), b"hello");
+    assert_eq!(report.pulled, 1);
+}
+
+#[test]
+fn stores_content_inline_when_it_is_small() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    // Act
+    a.put("k", &[7u8; 4096], PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Assert
+    assert!(keys_under(&net, ".bucketkeep/blobs/").is_empty());
+    assert_eq!(
+        keys_under(&net, ".bucketkeep/journal/a/"),
+        [".bucketkeep/journal/a/0000000000000001.json"]
+    );
+}
+
+#[test]
+fn stores_content_in_verified_chunks_when_it_is_large() {
+    // Arrange
+    let net = net();
+    let data = bytes(5_000, 1);
+    let mut a = open_with(&net, "a", small_chunks(), MemoryStateStore::new());
+    let mut b = open_with(&net, "b", small_chunks(), MemoryStateStore::new());
+    // Act
+    a.put("big.bin", &data, PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    assert!(keys_under(&net, ".bucketkeep/blobs/").len() > 2);
+    assert_eq!(b.get("big.bin").unwrap(), data);
+}
+
+#[test]
+fn skips_blob_upload_when_content_was_stored_before() {
+    // Arrange
+    let net = net();
+    let data = bytes(5_000, 2);
+    let mut a = open_with(&net, "a", small_chunks(), MemoryStateStore::new());
+    a.put("one.bin", &data, PutOptions::default()).unwrap();
+    net.server.clear_requests();
+    // Act
+    a.put("two.bin", &data, PutOptions::default()).unwrap();
+    // Assert
+    assert_eq!(blob_puts(&net), 0);
+}
+
+#[test]
+fn reports_conflict_when_policy_is_manual() {
+    // Arrange
+    let net = net();
+    let (mut a, mut b) = concurrent_edits(
+        &net,
+        with_policy(Policy::Manual),
+        with_policy(Policy::Manual),
+    );
+    // Act
+    let open_b = b.conflicts();
+    let keep = open_b[0].heads[0].clone();
+    b.resolve("p.txt", Choice::Keep(keep)).unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    // Assert
+    assert_eq!(open_b.len(), 1);
+    assert!(a.conflicts().is_empty());
+    assert!(b.conflicts().is_empty());
+    assert_eq!(a.get("p.txt").unwrap(), b"from a");
+    assert_eq!(b.get("p.txt").unwrap(), b"from a");
+}
+
+#[test]
+fn resolves_conflict_without_writing_when_last_writer_wins() {
+    // Arrange
+    let net = net();
+    // Act
+    let (mut a, mut b) =
+        concurrent_edits(&net, ReplicaOptions::default(), ReplicaOptions::default());
+    // Assert
+    assert!(a.conflicts().is_empty());
+    assert_eq!(a.get("p.txt").unwrap(), b"from b");
+    assert_eq!(b.get("p.txt").unwrap(), b"from b");
+}
+
+#[test]
+fn keeps_losing_edit_as_copy_when_policy_keeps_both() {
+    // Arrange
+    let net = net();
+    // Act
+    let (mut a, b) = concurrent_edits(
+        &net,
+        with_policy(Policy::KeepBoth),
+        with_policy(Policy::KeepBoth),
+    );
+    // Assert
+    for r in [&a, &b] {
+        let names: Vec<String> = r.list("").into_iter().map(|e| e.path.to_string()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names[0].starts_with("p (conflict a "), "{names:?}");
+        assert_eq!(names[1], "p.txt");
+        assert!(r.conflicts().is_empty());
+    }
+    assert_eq!(a.get("p.txt").unwrap(), b"from b");
+    let copy = a.list("").remove(0).path;
+    assert_eq!(a.get(copy.as_str()).unwrap(), b"from a");
+}
+
+#[test]
+fn converges_when_two_replicas_resolve_same_conflict() {
+    // Arrange
+    let net = net();
+    let (_a, _b) = concurrent_edits(
+        &net,
+        with_policy(Policy::Manual),
+        with_policy(Policy::Manual),
+    );
+    let mut x = open_with(
+        &net,
+        "x",
+        with_policy(Policy::KeepBoth),
+        MemoryStateStore::new(),
+    );
+    let mut y = open_with(
+        &net,
+        "y",
+        with_policy(Policy::KeepBoth),
+        MemoryStateStore::new(),
+    );
+    // Act
+    x.pull().unwrap();
+    y.pull().unwrap();
+    x.push().unwrap();
+    y.push().unwrap();
+    x.sync().unwrap();
+    // Assert
+    for r in [&x, &y] {
+        assert_eq!(r.list("").len(), 2);
+        assert!(r.conflicts().is_empty());
+    }
+    assert_eq!(x.list(""), y.list(""));
+}
+
+#[test]
+fn restores_old_content_when_earlier_revision_is_chosen() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("p", b"v1", PutOptions::default()).unwrap();
+    net.clock.advance(10);
+    a.put("p", b"v2", PutOptions::default()).unwrap();
+    let history = a.history("p").unwrap();
+    // Act
+    a.restore("p", &history[1].rev).unwrap();
+    // Assert
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].inline.as_deref(), Some(&b"v2"[..]));
+    assert_eq!(a.get("p").unwrap(), b"v1");
+    assert_eq!(a.history("p").unwrap().len(), 3);
+}
+
+#[test]
+fn brings_file_back_when_deleted_revision_is_restored() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    let mut b = open(&net, "b");
+    let rev = a.put("p", b"keep me", PutOptions::default()).unwrap();
+    a.delete("p").unwrap();
+    a.sync().unwrap();
+    // Act
+    let gone = a.get("p");
+    a.restore("p", &rev).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    assert!(matches!(gone, Err(crate::Error::NotFound(_))));
+    assert_eq!(b.get("p").unwrap(), b"keep me");
+}
+
+#[test]
+fn reuses_blobs_when_file_is_renamed() {
+    // Arrange
+    let net = net();
+    let data = bytes(5_000, 3);
+    let mut a = open_with(&net, "a", small_chunks(), MemoryStateStore::new());
+    let mut b = open_with(&net, "b", small_chunks(), MemoryStateStore::new());
+    a.put("old/name.bin", &data, PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    net.server.clear_requests();
+    // Act
+    a.rename("old/name.bin", "new/name.bin").unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(blob_puts(&net), 0);
+    assert!(b.stat("old/name.bin").is_none());
+    let moved = b.stat("new/name.bin").unwrap();
+    assert_eq!(
+        moved.moved_from.as_ref().map(LogicalPath::as_str),
+        Some("old/name.bin")
+    );
+    assert_eq!(b.get("new/name.bin").unwrap(), data);
+}
+
+#[test]
+fn moves_every_entry_when_directory_is_renamed() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("d/x", b"1", PutOptions::default()).unwrap();
+    a.put("d/sub/y", b"2", PutOptions::default()).unwrap();
+    a.put("dx", b"3", PutOptions::default()).unwrap();
+    // Act
+    a.rename("d", "e").unwrap();
+    // Assert
+    let names: Vec<String> = a.list("").into_iter().map(|e| e.path.to_string()).collect();
+    assert_eq!(names, ["dx", "e/sub/y", "e/x"]);
+}
+
+#[test]
+fn fails_integrity_when_blob_is_corrupted() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small_chunks(), MemoryStateStore::new());
+    let mut b = open_with(&net, "b", small_chunks(), MemoryStateStore::new());
+    a.put("big.bin", &bytes(5_000, 4), PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let blob = keys_under(&net, ".bucketkeep/blobs/").remove(0);
+    net.server.corrupt("bkt", &blob, b"evil".to_vec());
+    // Act
+    let out = b.get("big.bin");
+    // Assert
+    assert!(matches!(out, Err(crate::Error::Integrity(_))), "{out:?}");
+}
+
+#[test]
+fn retries_gap_when_middle_journal_entry_is_missing() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    let mut b = open(&net, "b");
+    for (i, p) in ["one", "two", "three"].into_iter().enumerate() {
+        a.put(p, &[i as u8], PutOptions::default()).unwrap();
+        a.sync().unwrap();
+    }
+    let key = ".bucketkeep/journal/a/0000000000000002.json";
+    let saved = net.server.object("bkt", key).unwrap();
+    net.server.remove("bkt", key);
+    // Act
+    let first = b.sync().unwrap();
+    let seen_first: Vec<String> = b.list("").into_iter().map(|e| e.path.to_string()).collect();
+    net.server.insert("bkt", key, saved);
+    let second = b.sync().unwrap();
+    // Assert
+    assert_eq!(seen_first, ["one"]);
+    assert_eq!(first.gaps.len(), 1);
+    assert_eq!(second.pulled, 2);
+    assert_eq!(b.list("").len(), 3);
+}
+
+#[test]
+fn fails_with_client_id_clash_when_state_is_cloned() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_with(&net, "a", ReplicaOptions::default(), store.clone());
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let mut twin = open_with(&net, "a", ReplicaOptions::default(), store.deep_copy());
+    a.put("p", b"2", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Act
+    twin.put("q", b"twin", PutOptions::default()).unwrap();
+    let out = twin.sync();
+    // Assert
+    assert!(
+        matches!(out, Err(crate::Error::ClientIdClash(_))),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn continues_own_journal_when_local_state_is_lost() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    drop(a);
+    // Act
+    let mut again = open(&net, "a");
+    again.put("q", b"2", PutOptions::default()).unwrap();
+    again.sync().unwrap();
+    // Assert
+    assert_eq!(again.get("p").unwrap(), b"1");
+    assert_eq!(keys_under(&net, ".bucketkeep/journal/a/").len(), 2);
+}
+
+#[test]
+fn ignores_future_clock_when_hlc_is_two_days_ahead_of_server() {
+    // Arrange
+    let net = net();
+    let ahead = Arc::new(FixedClock::new(T0 + 2 * DAY));
+    let mut a = Replica::open(
+        s3(&net, "a", ahead),
+        ReplicaOptions::default(),
+        MemoryStateStore::new(),
+    )
+    .unwrap();
+    let mut b = open(&net, "b");
+    a.put("p", b"from the future", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    // Act
+    let report = b.sync().unwrap();
+    let rev = b.put("p", b"now", PutOptions::default()).unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    // Assert
+    assert_eq!(report.skewed, [ClientId::new("a").unwrap()]);
+    let (hlc, _, _) = rev.parts().unwrap();
+    assert!(hlc.physical_ms < T0 + DAY, "b's clock followed a's");
+    assert_eq!(a.get("p").unwrap(), b"now");
+}
+
+#[test]
+fn pulls_commit_when_writer_clock_lags_by_hours() {
+    // Arrange
+    let net = net();
+    let behind = Arc::new(FixedClock::new(T0 - 5 * 3_600_000));
+    let mut b = open(&net, "b");
+    b.put("seen-first", b"x", PutOptions::default()).unwrap();
+    b.sync().unwrap();
+    let mut a = Replica::open(
+        s3(&net, "a", behind),
+        ReplicaOptions::default(),
+        MemoryStateStore::new(),
+    )
+    .unwrap();
+    a.put("late", b"y", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Act
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("late").unwrap(), b"y");
+}
+
+#[test]
+fn commits_once_when_journal_put_fails_then_retries() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    let mut b = open(&net, "b");
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    net.server.fail_next(
+        |r| r.method == Method::Put && r.url.path.contains("/journal/"),
+        Fault::DropAfterApply,
+    );
+    // Act
+    a.sync().unwrap();
+    a.put("q", b"2", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(keys_under(&net, ".bucketkeep/journal/a/").len(), 2);
+    assert_eq!(b.history("p").unwrap().len(), 1);
+    assert_eq!(b.get("q").unwrap(), b"2");
+}
+
+#[test]
+fn commits_once_when_push_fails_then_is_retried() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    for _ in 0..4 {
+        net.server.fail_next(
+            |r| r.method == Method::Put && r.url.path.contains("/journal/"),
+            Fault::Status(500, "InternalError"),
+        );
+    }
+    // Act
+    let failed = a.sync();
+    let retried = a.sync().unwrap();
+    // Assert
+    assert!(failed.is_err());
+    assert_eq!(retried.pushed, 1);
+    assert_eq!(
+        keys_under(&net, ".bucketkeep/journal/a/"),
+        [".bucketkeep/journal/a/0000000000000001.json"]
+    );
+}
+
+#[test]
+fn reads_nothing_again_when_replica_is_reopened_from_saved_state() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let store = MemoryStateStore::new();
+    let mut b = open_with(&net, "b", ReplicaOptions::default(), store.clone());
+    b.sync().unwrap();
+    drop(b);
+    net.server.clear_requests();
+    // Act
+    let mut b = open_with(&net, "b", ReplicaOptions::default(), store);
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("p").unwrap(), b"1");
+    let journal_gets = net
+        .server
+        .requests()
+        .iter()
+        .filter(|r| {
+            r.method == Method::Get && r.path.ends_with(".json") && r.path.contains("/journal/")
+        })
+        .count();
+    assert_eq!(journal_gets, 0);
+}
+
+#[test]
+fn lists_entries_under_directory_when_prefix_is_given() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    for p in ["d/a", "d/b/c", "dd", "e"] {
+        a.put(p, b"x", PutOptions::default()).unwrap();
+    }
+    // Act
+    let names: Vec<String> = a
+        .list("d")
+        .into_iter()
+        .map(|e| e.path.to_string())
+        .collect();
+    // Assert
+    assert_eq!(names, ["d/a", "d/b/c"]);
+}
+
+#[test]
+fn records_dirs_and_symlinks_when_written() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    let mut b = open(&net, "b");
+    let opts = PutOptions {
+        mode: Some(0o755),
+        mtime_ms: Some(42),
+        meta: vec![("k".into(), "v".into())],
+    };
+    // Act
+    a.put_dir("empty", opts.clone()).unwrap();
+    a.put_symlink("link", "empty/../x", opts).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    let dir = b.stat("empty").unwrap();
+    let link = b.stat("link").unwrap();
+    assert_eq!(dir.kind, Kind::Dir);
+    assert_eq!(dir.mode, Some(0o755));
+    assert_eq!(link.target.as_deref(), Some("empty/../x"));
+    assert_eq!(link.mtime_ms, 42);
+    assert_eq!(link.meta, vec![("k".to_string(), "v".to_string())]);
+}
+
+#[test]
+fn rejects_delete_when_path_does_not_exist() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    // Act
+    let out = a.delete("nope");
+    // Assert
+    assert!(matches!(out, Err(crate::Error::NotFound(_))));
+}
+
+#[test]
+fn keeps_namespaces_apart_when_prefixes_differ() {
+    // Arrange
+    let net = net();
+    let one = ReplicaOptions {
+        prefix: "apps/one".into(),
+        ..ReplicaOptions::default()
+    };
+    let two = ReplicaOptions {
+        prefix: "apps/two".into(),
+        ..ReplicaOptions::default()
+    };
+    let mut a = open_with(&net, "a", one, MemoryStateStore::new());
+    let mut b = open_with(&net, "b", two, MemoryStateStore::new());
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Act
+    b.sync().unwrap();
+    // Assert
+    assert!(b.stat("p").is_none());
+    assert!(keys_under(&net, "apps/one/.bucketkeep/journal/a/").len() == 1);
+}
+
+#[test]
+fn refuses_bucket_when_layout_is_from_a_newer_version() {
+    // Arrange
+    let net = net();
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/format.json",
+        br#"{"format":99,"engine":"bucketkeep"}"#.to_vec(),
+    );
+    // Act
+    let out = Replica::open(
+        s3(&net, "a", net.clock.clone()),
+        ReplicaOptions::default(),
+        MemoryStateStore::new(),
+    );
+    // Assert
+    assert!(matches!(out, Err(crate::Error::Unsupported(_))));
+}
+
+#[test]
+fn rejects_prefix_when_it_is_not_a_clean_path() {
+    // Arrange
+    let net = net();
+    let opts = ReplicaOptions {
+        prefix: "../up".into(),
+        ..ReplicaOptions::default()
+    };
+    // Act
+    let out = Replica::open(
+        s3(&net, "a", net.clock.clone()),
+        opts,
+        MemoryStateStore::new(),
+    );
+    // Assert
+    assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
+}
+
+#[test]
+fn works_without_conditional_writes_when_store_lacks_them() {
+    // Arrange
+    let net = net();
+    net.server.set_conditional_writes(false);
+    let mut a = open(&net, "a");
+    let mut b = open(&net, "b");
+    // Act
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("p").unwrap(), b"1");
+}
+
+#[test]
+fn rejects_state_when_it_belongs_to_another_client() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    drop(open_with(
+        &net,
+        "a",
+        ReplicaOptions::default(),
+        store.clone(),
+    ));
+    // Act
+    let out = Replica::open(
+        s3(&net, "b", net.clock.clone()),
+        ReplicaOptions::default(),
+        store,
+    );
+    // Assert
+    assert!(matches!(out, Err(crate::Error::State(_))));
+}
+
+#[test]
+fn writes_new_content_when_conflict_is_resolved_with_write() {
+    // Arrange
+    let net = net();
+    let (mut a, mut b) = concurrent_edits(
+        &net,
+        with_policy(Policy::Manual),
+        with_policy(Policy::Manual),
+    );
+    // Act
+    b.resolve("p.txt", Choice::Write(b"merged".to_vec()))
+        .unwrap();
+    b.sync().unwrap();
+    a.sync().unwrap();
+    // Assert
+    assert!(a.conflicts().is_empty());
+    assert_eq!(a.get("p.txt").unwrap(), b"merged");
+}
+
+#[test]
+fn deletes_children_when_directory_is_deleted() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("d/x", b"1", PutOptions::default()).unwrap();
+    a.put("d/y/z", b"2", PutOptions::default()).unwrap();
+    a.put("dd", b"3", PutOptions::default()).unwrap();
+    // Act
+    a.delete("d").unwrap();
+    // Assert
+    let names: Vec<String> = a.list("").into_iter().map(|e| e.path.to_string()).collect();
+    assert_eq!(names, ["dd"]);
+}
+
+#[test]
+fn rejects_rename_when_destination_is_inside_source() {
+    // Arrange
+    let net = net();
+    let mut a = open(&net, "a");
+    a.put("d/x", b"1", PutOptions::default()).unwrap();
+    // Act
+    let out = a.rename("d", "d/sub");
+    // Assert
+    assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
+}
