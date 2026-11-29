@@ -7,8 +7,10 @@
 pub mod crypto;
 pub mod encoding;
 mod error;
+pub mod http;
 pub mod json;
 mod secret;
+pub mod time;
 pub mod xml;
 
 pub use error::{Error, Result, ServiceError};
