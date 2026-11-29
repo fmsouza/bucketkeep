@@ -161,6 +161,60 @@ what it staged stays staged. The replica still keeps every revision in memory (s
 `prefer_edit` (on by default) makes an edit win over a concurrent delete. Nothing is ever lost:
 every losing revision stays in `history()` until compaction's retention drops it.
 
+#### Your own rules
+
+For anything the three policies cannot say, install a resolver in `ReplicaOptions::resolver`. A
+pull asks it about every path whose heads disagree, and it answers with a `Decision`: `Keep(rev)`,
+`Write(bytes)` (a merge), `Delete`, `KeepBoth`, `Defer` (leave it open for `resolve()`), or any of
+those plus `ExtraWrite`s made in the same commit. `Resolvers` routes paths to resolvers by glob or
+folder, and `lww()`, `keep_both()`, `prefer_delete()`, `prefer_edit()` and `manual()` are the
+built-in policies as building blocks.
+
+```rust
+use bucketkeep::sync::resolver::{lww, prefer_delete};
+use bucketkeep::sync::{ConflictContext, Decision, ExtraWrite, Kind, Resolvers};
+
+// Keep the newest edit and the losing one under versions/<path>/<client>-<time>.
+fn keep_loser_as_version(c: &ConflictContext<'_>) -> bucketkeep::Result<Decision> {
+    let newest = c.deterministic_tiebreak();
+    let mut extra = Vec::new();
+    // Only files have content to keep; a losing delete has none.
+    for loser in c.heads.iter().filter(|h| h.rev != newest.rev && h.kind == Kind::File) {
+        let name = format!("versions/{}/{}-{}", c.path, loser.client, loser.hlc.physical_ms);
+        extra.push(ExtraWrite::new(&name, c.content(&loser.rev)?)?);
+    }
+    Ok(Decision::Keep(newest.rev.clone()).with(extra))
+}
+
+let options = ReplicaOptions {
+    resolver: Some(Box::new(
+        Resolvers::new()
+            .on("photos/*/develop.json", keep_loser_as_version)
+            .on("photos/*/deleted", prefer_delete())
+            .fallback(lww()),
+    )),
+    ..ReplicaOptions::default()
+};
+```
+
+`ConflictContext` carries the path, every head (`heads`), the nearest common ancestor when the
+history has one (`base`, for three-way merges) and `content(&rev)` to read any of their content on
+demand. `SyncReport::settled` lists each decision (`path`, `decision`, `winner`, `losers`) once.
+A resolver must be **deterministic**: the same heads and content must give the same decision on
+every replica, with no wall clock or randomness, because replicas settle the same conflict
+independently. `Keep` and `Delete` write nothing when the outcome is what every replica already
+shows (the last writer, with `prefer_edit` deciding edit against delete); anything else is one
+revision whose parents are all the heads, and extra writes that already show the same content are
+skipped, so replicas settling the same way never pile up copies. If two replicas write different
+merges at once, those merges are a conflict again and the resolver sees them as the heads. A
+conflict settled without a write stays a fork in history; the replica remembers (in memory) that
+it decided, so after a restart it is decided and reported once more.
+A resolver that returns an error fails the pull (nothing is saved and the next pull asks again),
+so return `Defer` for a conflict you cannot decide rather than an error. `base` is what this
+replica's history holds: a replica that loaded a snapshot or compacted old history may have no
+common ancestor where another has one, so a merge should cope with `base` being `None`.
+Options holding a resolver cannot be cloned.
+
 ### What changed
 
 `sync()` (and `pull()`/`push()`) returns `SyncReport::changes`: one `Change { path, kind, rev,
@@ -208,6 +262,7 @@ writes where the store supports them), so only one replica does maintenance at a
 |---|---|---|
 | `prefix` | `""` | Keep everything under this folder of the bucket. |
 | `policy`, `prefer_edit` | LWW, `true` | Conflict handling. |
+| `resolver` | none | Your own conflict resolution; replaces `policy` (see [Your own rules](#your-own-rules)). |
 | `inline_max` | 4096 | Content up to this size lives in the journal record. |
 | `chunk_params` | 256 KiB / 1 MiB / 4 MiB | Chunk sizes (min/avg/max). |
 | `encryption` | none | `EncryptionKey::from_bytes` or `from_passphrase`: journal, snapshots, blobs and logs are sealed with ChaCha20-Poly1305 and blob names are keyed hashes. The bucket then holds no paths, names or content in the clear. |
@@ -316,7 +371,10 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 
 `config` is `{client_id, endpoint, bucket, access_key_id, secret_access_key, session_token?,
 region?, addressing?, insecure_http?}`; `options` mirrors `ReplicaOptions` (`policy` is `last_writer_wins`,
-`keep_both` or `manual`; `encryption_key_b64` or `passphrase {text, salt_b64, iterations?}`).
+`keep_both` or `manual`; `encryption_key_b64` or `passphrase {text, salt_b64, iterations?}`;
+`resolvers` is `{routes: [{glob | prefix, resolver}], fallback?}` with built-in resolvers `lww`,
+`keep_both`, `prefer_delete`, `prefer_edit` and `manual`, and sync reports carry `settled`). Custom
+resolvers are Rust code and exist only natively.
 
 `http_send` is synchronous. Hosts with blocking HTTP (wasmtime from Go, Python, Rust, .NET, the
 JVM; wasm3; WAMR) implement it directly. JavaScript hosts either run the module in a worker
