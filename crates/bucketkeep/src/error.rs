@@ -56,6 +56,13 @@ pub enum Error {
     ClientIdClash(String),
     /// The local state store failed or holds something unusable.
     State(String),
+    /// The local state was saved for one namespace but the bucket holds another at this prefix.
+    NamespaceMismatch {
+        /// The namespace id the local state belongs to.
+        expected: String,
+        /// The namespace id found in the bucket.
+        found: String,
+    },
     /// The store or the bucket layout lacks something this operation needs.
     Unsupported(String),
     /// A sync conflict left to the caller, or maintenance blocked by another replica.
@@ -124,6 +131,10 @@ impl fmt::Display for Error {
                 "client id `{id}` is already writing to this bucket from another machine"
             ),
             Self::State(why) => write!(f, "local state: {why}"),
+            Self::NamespaceMismatch { expected, found } => write!(
+                f,
+                "the local state belongs to namespace `{expected}` but the bucket holds namespace `{found}` here"
+            ),
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Conflict(why) => write!(f, "conflict: {why}"),
             Self::Io(why) => write!(f, "local filesystem: {why}"),

@@ -780,3 +780,214 @@ fn rejects_rename_when_destination_is_inside_source() {
     // Assert
     assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
 }
+
+// --- namespace ids and re-homing ---
+
+/// A second server holding a copy of everything under `from` at `to`.
+fn copy_namespace(src: &Net, from: &str, to: &str) -> Net {
+    let dst = net();
+    for key in src.server.keys("bkt") {
+        if let Some(rest) = key.strip_prefix(from) {
+            let data = src.server.object("bkt", &key).unwrap();
+            dst.server.insert("bkt", &format!("{to}{rest}"), data);
+        }
+    }
+    dst
+}
+
+fn fresh() -> Net {
+    net()
+}
+
+fn at(prefix: &str) -> ReplicaOptions {
+    ReplicaOptions {
+        prefix: prefix.into(),
+        ..ReplicaOptions::default()
+    }
+}
+
+fn puts(net: &Net) -> Vec<String> {
+    net.server
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Put)
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+fn without_namespace(store: &MemoryStateStore, id: &str) -> MemoryStateStore {
+    let text = String::from_utf8(store.snapshot().unwrap()).unwrap();
+    let legacy = text.replace(&format!("\"namespace\":\"{id}\","), "");
+    assert_ne!(legacy, text);
+    let mut old = MemoryStateStore::new();
+    old.save(legacy.as_bytes()).unwrap();
+    old
+}
+
+#[test]
+fn assigns_namespace_id_when_namespace_is_created() {
+    // Arrange
+    let net = net();
+    // Act
+    let a = open_with(&net, "a", at("a"), MemoryStateStore::new());
+    let again = open_with(&net, "b", at("a"), MemoryStateStore::new());
+    // Assert
+    assert_eq!(a.namespace_id().len(), 32);
+    assert_eq!(a.namespace_id(), again.namespace_id());
+}
+
+#[test]
+fn gives_distinct_ids_when_two_namespaces_are_created() {
+    // Arrange
+    let net = net();
+    // Act
+    let a = open_with(&net, "a", at("a"), MemoryStateStore::new());
+    let b = open_with(&net, "a", at("b"), MemoryStateStore::new());
+    // Assert
+    assert_ne!(a.namespace_id(), b.namespace_id());
+}
+
+#[test]
+fn assigns_id_once_when_namespace_predates_ids() {
+    // Arrange
+    let net = net();
+    let old = br#"{"format":1,"engine":"bucketkeep","encrypted":false}"#.to_vec();
+    net.server.insert("bkt", "old/.bucketkeep/format.json", old);
+    // Act
+    let first = open_with(&net, "a", at("old"), MemoryStateStore::new());
+    let second = open_with(&net, "b", at("old"), MemoryStateStore::new());
+    // Assert
+    assert_eq!(first.namespace_id().len(), 32);
+    assert_eq!(first.namespace_id(), second.namespace_id());
+}
+
+#[test]
+fn continues_from_state_when_state_has_no_namespace_id() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_with(&net, "a", at("a"), store.clone());
+    a.put("x", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let id = a.namespace_id().to_string();
+    let old_store = without_namespace(&store, &id);
+    // Act
+    let mut again = open_with(&net, "a", at("a"), old_store);
+    // Assert
+    assert_eq!(again.get("x").unwrap(), b"1");
+    assert_eq!(again.namespace_id(), id);
+}
+
+#[test]
+fn continues_without_uploads_when_namespace_is_copied_to_another_prefix() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_with(&net, "a", at("a"), store.clone());
+    a.put("docs/x.txt", b"one", PutOptions::default()).unwrap();
+    a.put("big.bin", &bytes(20_000, 3), PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let moved = copy_namespace(&net, "a/", "b/");
+    moved.server.clear_requests();
+    // Act
+    let mut b = open_with(&moved, "a", at("b"), store.clone());
+    let report = b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("docs/x.txt").unwrap(), b"one");
+    assert_eq!(b.namespace_id(), a.namespace_id());
+    assert_eq!((report.pulled, report.pushed), (0, 0));
+    assert!(puts(&moved).is_empty(), "{:?}", puts(&moved));
+}
+
+#[test]
+fn pushes_only_staged_work_when_replica_is_rehomed_with_pending_changes() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_with(&net, "a", at("a"), store.clone());
+    a.put("old.txt", b"old", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    a.put("new.txt", b"new", PutOptions::default()).unwrap();
+    let moved = copy_namespace(&net, "a/", "b/");
+    moved.server.clear_requests();
+    // Act
+    let mut b = open_with(&moved, "a", at("b"), store.clone());
+    b.sync().unwrap();
+    let mut other = open_with(&moved, "z", at("b"), MemoryStateStore::new());
+    other.sync().unwrap();
+    // Assert
+    assert_eq!(other.get("new.txt").unwrap(), b"new");
+    assert_eq!(other.get("old.txt").unwrap(), b"old");
+    assert!(puts(&moved).iter().all(|p| !p.contains("old.txt")));
+}
+
+#[test]
+fn refuses_with_namespace_mismatch_when_state_meets_another_namespace() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let a = open_with(&net, "a", at("a"), store.clone());
+    let expected = a.namespace_id().to_string();
+    let other = fresh();
+    let stranger = open_with(&other, "z", at("b"), MemoryStateStore::new());
+    let found = stranger.namespace_id().to_string();
+    // Act
+    let res = Replica::open(s3(&other, "a", other.clock.clone()), at("b"), store);
+    // Assert
+    assert!(
+        matches!(&res, Err(Error::NamespaceMismatch { expected: e, found: f }) if *e == expected && *f == found),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn refuses_with_namespace_mismatch_when_same_prefix_holds_another_namespace() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    open_with(&net, "a", at("a"), store.clone());
+    let other = fresh();
+    open_with(&other, "z", at("a"), MemoryStateStore::new());
+    // Act
+    let res = Replica::open(s3(&other, "a", other.clock.clone()), at("a"), store);
+    // Assert
+    assert!(
+        matches!(res, Err(Error::NamespaceMismatch { .. })),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn reports_state_error_when_copied_journals_are_behind_local_cursors() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_with(&net, "a", at("a"), store.clone());
+    a.put("one", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let stale = copy_namespace(&net, "a/", "b/");
+    a.put("two", b"2", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Act
+    let res = Replica::open(s3(&stale, "a", stale.clock.clone()), at("b"), store);
+    // Assert
+    assert!(
+        matches!(&res, Err(Error::State(m)) if m.contains("behind")),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn refuses_old_state_when_prefix_changed_and_state_has_no_namespace_id() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let a = open_with(&net, "a", at("a"), store.clone());
+    let old_store = without_namespace(&store, a.namespace_id());
+    let moved = copy_namespace(&net, "a/", "b/");
+    // Act
+    let res = Replica::open(s3(&moved, "a", moved.clock.clone()), at("b"), old_store);
+    // Assert
+    assert!(matches!(res, Err(Error::State(_))), "{res:?}");
+}

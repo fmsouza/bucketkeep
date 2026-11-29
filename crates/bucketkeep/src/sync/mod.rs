@@ -19,9 +19,11 @@ mod testkit;
 
 pub use conflict::{Policy, Resolution, conflict_copy_name};
 pub use fold::{Conflict, State};
+pub mod namespace;
 pub mod replica;
 pub mod state;
 
+pub use namespace::namespaces;
 pub use replica::{Choice, Entry, PutOptions, Replica, ReplicaOptions, SyncReport};
 #[cfg(not(target_arch = "wasm32"))]
 pub use state::FileStateStore;
