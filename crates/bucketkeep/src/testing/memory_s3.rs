@@ -666,6 +666,16 @@ fn acl_doc() -> Element {
         .with_child(Element::new("AccessControlList").with_child(grant))
 }
 
+/// A key or prefix as listed: URL-encoded like AWS (space as `+`) when the request asked for
+/// `encoding-type=url`.
+fn listed(c: &Ctx<'_>, text: &str) -> String {
+    if c.q("encoding-type") == Some("url") {
+        percent::encode(text, true).replace("%20", "+")
+    } else {
+        text.to_string()
+    }
+}
+
 fn list_objects(env: &mut Env<'_>, c: &Ctx<'_>) -> Resp {
     let v2 = c.q("list-type") == Some("2");
     let prefix = c.q("prefix").unwrap_or("");
@@ -733,11 +743,14 @@ fn list_objects(env: &mut Env<'_>, c: &Ctx<'_>) -> Resp {
     let mut el = Element::new("ListBucketResult")
         .with_attr("xmlns", "http://s3.amazonaws.com/doc/2006-03-01/")
         .with_child(Element::text_node("Name", env.name.clone()))
-        .with_child(Element::text_node("Prefix", prefix))
+        .with_child(Element::text_node("Prefix", listed(c, prefix)))
         .with_child(Element::text_node("MaxKeys", max_keys.to_string()))
         .with_child(Element::text_node("IsTruncated", truncated.to_string()));
     if let Some(d) = delimiter {
-        el.push(Element::text_node("Delimiter", d));
+        el.push(Element::text_node("Delimiter", listed(c, d)));
+    }
+    if c.q("encoding-type") == Some("url") {
+        el.push(Element::text_node("EncodingType", "url"));
     }
     if v2 {
         el.push(Element::text_node(
@@ -765,7 +778,7 @@ fn list_objects(env: &mut Env<'_>, c: &Ctx<'_>) -> Resp {
     for (key, o) in contents {
         el.push(
             Element::new("Contents")
-                .with_child(Element::text_node("Key", key))
+                .with_child(Element::text_node("Key", listed(c, &key)))
                 .with_child(Element::text_node("LastModified", iso(o.last_modified)))
                 .with_child(Element::text_node("ETag", o.etag))
                 .with_child(Element::text_node("Size", o.data.len().to_string()))
@@ -773,7 +786,9 @@ fn list_objects(env: &mut Env<'_>, c: &Ctx<'_>) -> Resp {
         );
     }
     for p in prefixes {
-        el.push(Element::new("CommonPrefixes").with_child(Element::text_node("Prefix", p)));
+        el.push(
+            Element::new("CommonPrefixes").with_child(Element::text_node("Prefix", listed(c, &p))),
+        );
     }
     xml_resp(200, &el)
 }

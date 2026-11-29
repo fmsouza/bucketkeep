@@ -655,3 +655,32 @@ fn serves_object_when_inserted_directly() {
     // Assert
     assert_eq!(server.object("b", "direct").as_deref(), Some(&b"raw"[..]));
 }
+
+#[test]
+fn encodes_listed_keys_when_url_encoding_is_requested() {
+    // Arrange
+    let mut s = server();
+    send(&mut s, Method::Put, "/b/dir/a%20b%2Bc", &[], b"x");
+    // Act
+    let plain = send(&mut s, Method::Get, "/b?list-type=2", &[], b"");
+    let encoded = send(
+        &mut s,
+        Method::Get,
+        "/b?list-type=2&encoding-type=url",
+        &[],
+        b"",
+    );
+    // Assert
+    let key = |r: &HttpResponse| {
+        body_xml(r)
+            .child("Contents")
+            .and_then(|c| c.child_text("Key"))
+            .unwrap()
+    };
+    assert_eq!(key(&plain), "dir/a b+c");
+    assert_eq!(key(&encoded), "dir/a+b%2Bc");
+    assert_eq!(
+        body_xml(&encoded).child_text("EncodingType").as_deref(),
+        Some("url")
+    );
+}
