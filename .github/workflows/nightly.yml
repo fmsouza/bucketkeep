@@ -157,15 +157,18 @@ jobs:
     timeout-minutes: 15
     env:
       VERSION: ${{ needs.plan.outputs.version }}
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      # Only whether the token exists; the token itself reaches the Publish step alone.
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.CARGO_REGISTRY_TOKEN != ''
+        if: env.HAS_TOKEN == 'true'
         with:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
       - name: Publish
-        if: env.CARGO_REGISTRY_TOKEN != ''
+        if: env.HAS_TOKEN == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           rustup toolchain install
           sed -i "s/^version = \"0\.0\.0\"/version = \"$VERSION\"/; s/bucketkeep = { version = \"0\.0\.0\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
