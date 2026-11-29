@@ -93,7 +93,13 @@ jobs:
           sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/; s/^bucketkeep = \{ version = \"[^\"]*\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace --offline
           grep -q "^version = \"$VERSION\"" Cargo.toml
-          mkdir -p stamp && cp Cargo.toml Cargo.lock stamp/
+          # The README's install snippets pin the git tag; point them at the release being cut.
+          sed -i -E "s#(github\.com/fmsouza/bucketkeep\", tag = \")v[0-9]+\.[0-9]+\.[0-9]+\"#\1v$VERSION\"#g" README.md
+          if grep -E 'github\.com/fmsouza/bucketkeep", tag = "v' README.md | grep -vq "tag = \"v$VERSION\""; then
+            echo "::error::README.md still pins an install tag other than v$VERSION"; exit 1
+          fi
+          grep -q "tag = \"v$VERSION\"" README.md || { echo "::error::README.md has no install tag to stamp"; exit 1; }
+          mkdir -p stamp && cp Cargo.toml Cargo.lock README.md stamp/
       - run: cargo test --workspace --all-features
       - name: Build the artifacts
         run: |
@@ -121,9 +127,9 @@ jobs:
           retention-days: 3
 
   # The only job that writes: a release commit on main carrying the stamped version (so the tag's
-  # Cargo.toml says what was released), then the tag and the release together, with signed SLSA
-  # build provenance for every asset. Main only fast-forwards: if it moved since the plan, nothing
-  # is written and the next night tries again.
+  # Cargo.toml says what was released, and the README's install snippets name the new tag), then
+  # the tag and the release together, with signed SLSA build provenance for every asset. Main only
+  # fast-forwards: if it moved since the plan, nothing is written and the next night tries again.
   publish:
     needs: [plan, build]
     if: needs.plan.outputs.version != ''
@@ -159,8 +165,9 @@ jobs:
           base_tree=$(gh api "repos/$GH_REPO/git/commits/$SHA" --jq .tree.sha)
           toml=$(blob stamp/Cargo.toml)
           lock=$(blob stamp/Cargo.lock)
-          tree=$(jq -n --arg b "$base_tree" --arg t "$toml" --arg l "$lock" \
-            '{base_tree: $b, tree: [{path: "Cargo.toml", mode: "100644", type: "blob", sha: $t}, {path: "Cargo.lock", mode: "100644", type: "blob", sha: $l}]}' \
+          readme=$(blob stamp/README.md)
+          tree=$(jq -n --arg b "$base_tree" --arg t "$toml" --arg l "$lock" --arg r "$readme" \
+            '{base_tree: $b, tree: [{path: "Cargo.toml", mode: "100644", type: "blob", sha: $t}, {path: "Cargo.lock", mode: "100644", type: "blob", sha: $l}, {path: "README.md", mode: "100644", type: "blob", sha: $r}]}' \
             | gh api "repos/$GH_REPO/git/trees" --input - --jq .sha)
           commit=$(jq -n --arg m "chore(release): v$VERSION" --arg t "$tree" --arg p "$SHA" \
             '{message: $m, tree: $t, parents: [$p]}' \
