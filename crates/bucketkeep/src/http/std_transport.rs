@@ -2,7 +2,7 @@
 //! CI) and for endpoints reached through a local TLS-terminating proxy or sidecar.
 //!
 //! It deliberately does not speak TLS: a hand-written TLS stack would be the weakest part of a
-//! security-first library. For HTTPS, implement [`Transport`](super::Transport) over the HTTP
+//! security-first library. For HTTPS, implement [`Transport`] over the HTTP
 //! client your application already trusts (see the README). Plain HTTP to anything but loopback
 //! is refused unless [`StdTransportOptions::allow_insecure_http`] is set, because SigV4 signs but
 //! does not encrypt: the payload and the request metadata would cross the network in the clear.
