@@ -1,15 +1,15 @@
-//! A blocking HTTP/1.1 client over `std::net`, for loopback S3 servers (MinIO in development and
-//! CI) and for endpoints reached through a local TLS-terminating proxy or sidecar.
+//! A blocking HTTP/1.1 client built on `ureq`, with TLS from `rustls` and the Mozilla root
+//! certificates (`webpki-roots`).
 //!
-//! It deliberately does not speak TLS: a hand-written TLS stack would be the weakest part of a
-//! security-first library. For HTTPS, implement [`Transport`] over the HTTP
-//! client your application already trusts (see the README). Plain HTTP to anything but loopback
-//! is refused unless [`StdTransportOptions::allow_insecure_http`] is set, because SigV4 signs but
-//! does not encrypt: the payload and the request metadata would cross the network in the clear.
+//! Plain HTTP to anything but loopback is refused unless
+//! [`StdTransportOptions::allow_insecure_http`] is set, because SigV4 signs but does not encrypt:
+//! the payload and the request metadata would cross the network in the clear. Redirects are not
+//! followed (a signature is bound to its host) and response bodies are never decompressed.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+use ureq::Agent;
+use ureq::http;
 
 use super::{Headers, HttpRequest, HttpResponse, Method, Scheme, Transport};
 use crate::{Error, Result};
@@ -19,7 +19,7 @@ use crate::{Error, Result};
 pub struct StdTransportOptions {
     /// Connect timeout.
     pub connect_timeout: Duration,
-    /// Longest the transport waits for the next byte (a stall, not a total deadline).
+    /// Longest the transport waits for the next read or write (a stall, not a total deadline).
     pub io_timeout: Duration,
     /// Largest response body accepted, in bytes.
     pub max_body: usize,
@@ -39,253 +39,84 @@ impl Default for StdTransportOptions {
 }
 
 const MAX_HEAD: usize = 64 * 1024;
-const MAX_HEADERS: usize = 200;
 
-/// Blocking HTTP/1.1 over `std::net`, keeping one idle connection for reuse.
+/// Blocking HTTP/1.1 and HTTPS over `ureq`, pooling connections for reuse.
 #[derive(Debug)]
 pub struct StdTransport {
     options: StdTransportOptions,
-    idle: Option<(String, BufReader<TcpStream>)>,
+    agent: Agent,
 }
 
 impl StdTransport {
     /// A transport with `options`.
     pub fn new(options: StdTransportOptions) -> Self {
-        Self {
-            options,
-            idle: None,
-        }
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_response_header_size(MAX_HEAD)
+            .timeout_connect(Some(options.connect_timeout))
+            .timeout_per_read(Some(options.io_timeout))
+            .timeout_per_write(Some(options.io_timeout))
+            .build()
+            .into();
+        Self { options, agent }
     }
+}
 
-    fn connect(&self, host: &str, port: u16) -> Result<BufReader<TcpStream>> {
-        let addrs: Vec<SocketAddr> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| Error::Transport(format!("cannot resolve {host}: {e}")))?
-            .collect();
-        let mut last = None;
-        for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.options.connect_timeout) {
-                Ok(stream) => {
-                    stream
-                        .set_read_timeout(Some(self.options.io_timeout))
-                        .and_then(|()| stream.set_write_timeout(Some(self.options.io_timeout)))
-                        .and_then(|()| stream.set_nodelay(true))
-                        .map_err(|e| Error::Transport(e.to_string()))?;
-                    return Ok(BufReader::new(stream));
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(Error::Transport(match last {
-            Some(e) => format!("cannot connect to {host}:{port}: {e}"),
-            None => format!("{host} resolved to no address"),
-        }))
-    }
-
-    fn exchange(
-        &self,
-        conn: &mut BufReader<TcpStream>,
-        req: &HttpRequest,
-    ) -> Result<(HttpResponse, bool)> {
-        let mut head = format!(
-            "{} {} HTTP/1.1\r\n",
-            req.method.as_str(),
-            req.url.request_target()
-        );
-        if !req.headers.contains("host") {
-            head.push_str(&format!("Host: {}\r\n", req.url.host_header()));
-        }
-        for (k, v) in req.headers.iter() {
-            if k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
-                return Err(Error::invalid(
-                    "header",
-                    format!("`{k}` contains a line break"),
-                ));
-            }
-            head.push_str(&format!("{k}: {v}\r\n"));
-        }
-        if !req.headers.contains("content-length")
-            && (!req.body.is_empty() || matches!(req.method, Method::Put | Method::Post))
-        {
-            head.push_str(&format!("Content-Length: {}\r\n", req.body.len()));
-        }
-        head.push_str("\r\n");
-        let io = |e: std::io::Error| Error::Transport(e.to_string());
-        let stream = conn.get_mut();
-        stream.write_all(head.as_bytes()).map_err(io)?;
-        stream.write_all(&req.body).map_err(io)?;
-        stream.flush().map_err(io)?;
-        read_response(conn, req.method == Method::Head, self.options.max_body)
-    }
+fn transport(e: impl std::fmt::Display) -> Error {
+    Error::Transport(e.to_string())
 }
 
 impl Transport for StdTransport {
     fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse> {
-        if req.url.scheme == Scheme::Https {
-            return Err(Error::Unsupported(
-                "StdTransport speaks plain HTTP only; supply a TLS-capable Transport for https"
-                    .into(),
-            ));
-        }
-        if !req.url.is_loopback() && !self.options.allow_insecure_http {
+        if req.url.scheme == Scheme::Http
+            && !req.url.is_loopback()
+            && !self.options.allow_insecure_http
+        {
             return Err(Error::Unsupported(format!(
                 "refusing plain HTTP to non-loopback host {}; set allow_insecure_http to override",
                 req.url.host
             )));
         }
-        let key = format!("{}:{}", req.url.host, req.url.effective_port());
-        if let Some((idle_key, mut conn)) = self.idle.take()
-            && idle_key == key
+        let mut builder = http::Request::builder()
+            .method(req.method.as_str())
+            .uri(req.url.to_string());
+        for (k, v) in req.headers.iter() {
+            builder = builder.header(k, v);
+        }
+        if !req.headers.contains("content-length")
+            && (!req.body.is_empty() || matches!(req.method, Method::Put | Method::Post))
         {
-            // A pooled connection the server closed fails before any response byte; only then
-            // is a resend safe, and only for idempotent methods.
-            match self.exchange(&mut conn, req) {
-                Ok((resp, reusable)) => {
-                    if reusable {
-                        self.idle = Some((key, conn));
-                    }
-                    return Ok(resp);
-                }
-                Err(Error::Transport(_)) if req.method.is_idempotent() => {}
-                Err(e) => return Err(e),
-            }
+            builder = builder.header("content-length", req.body.len());
         }
-        let mut conn = self.connect(&req.url.host, req.url.effective_port())?;
-        let (resp, reusable) = self.exchange(&mut conn, req)?;
-        if reusable {
-            self.idle = Some((key, conn));
+        let request = builder
+            .body(req.body.as_slice())
+            .map_err(|e| Error::invalid("http request", e.to_string()))?;
+        let mut response = self.agent.run(request).map_err(transport)?;
+        let mut headers = Headers::default();
+        for (name, value) in response.headers() {
+            headers.append(
+                name.as_str(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            );
         }
-        Ok(resp)
-    }
-}
-
-fn read_line<R: BufRead>(r: &mut R, budget: &mut usize) -> Result<String> {
-    let mut line = Vec::new();
-    let n = r
-        .by_ref()
-        .take(*budget as u64 + 1)
-        .read_until(b'\n', &mut line)
-        .map_err(|e| Error::Transport(e.to_string()))?;
-    if n == 0 {
-        return Err(Error::Transport(
-            "connection closed before the response".into(),
-        ));
-    }
-    if n > *budget {
-        return Err(Error::Transport("response head too large".into()));
-    }
-    *budget -= n;
-    if !line.ends_with(b"\r\n") {
-        return Err(Error::Transport(
-            "response line not terminated by CRLF".into(),
-        ));
-    }
-    line.truncate(line.len() - 2);
-    String::from_utf8(line).map_err(|_| Error::Transport("response head is not utf-8".into()))
-}
-
-fn read_exact_body<R: Read>(r: &mut R, len: usize, out: &mut Vec<u8>) -> Result<()> {
-    let start = out.len();
-    out.resize(start + len, 0);
-    r.read_exact(&mut out[start..])
-        .map_err(|e| Error::Transport(format!("body cut short: {e}")))
-}
-
-/// Read one response; returns it and whether the connection can carry another request.
-fn read_response<R: BufRead>(
-    r: &mut R,
-    head_only: bool,
-    max_body: usize,
-) -> Result<(HttpResponse, bool)> {
-    let mut budget = MAX_HEAD;
-    let status_line = read_line(r, &mut budget)?;
-    let mut parts = status_line.splitn(3, ' ');
-    let version = parts.next().unwrap_or("");
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(Error::Transport(format!(
-            "not an HTTP response: `{status_line}`"
-        )));
-    }
-    let status: u16 = parts
-        .next()
-        .filter(|s| s.len() == 3)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| Error::Transport(format!("bad status line `{status_line}`")))?;
-    let mut headers = Headers::new();
-    loop {
-        let line = read_line(r, &mut budget)?;
-        if line.is_empty() {
-            break;
-        }
-        if headers.len() >= MAX_HEADERS {
-            return Err(Error::Transport("too many response headers".into()));
-        }
-        let (k, v) = line
-            .split_once(':')
-            .ok_or_else(|| Error::Transport(format!("bad header line `{line}`")))?;
-        headers.append(k.trim(), v.trim());
-    }
-    let mut keep_alive = version == "HTTP/1.1"
-        && !headers
-            .get("connection")
-            .is_some_and(|c| c.eq_ignore_ascii_case("close"));
-    let mut body = Vec::new();
-    let no_body = head_only || status == 204 || status == 304 || (100..200).contains(&status);
-    if !no_body {
-        let chunked = headers
-            .get("transfer-encoding")
-            .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
-        if chunked {
-            loop {
-                let mut budget = MAX_HEAD;
-                let size_line = read_line(r, &mut budget)?;
-                let size_hex = size_line.split(';').next().unwrap_or("").trim();
-                let size = usize::from_str_radix(size_hex, 16)
-                    .map_err(|_| Error::Transport(format!("bad chunk size `{size_line}`")))?;
-                if size == 0 {
-                    while !read_line(r, &mut budget)?.is_empty() {}
-                    break;
-                }
-                if body.len().saturating_add(size) > max_body {
-                    return Err(Error::Transport(format!(
-                        "response body over {max_body} bytes"
-                    )));
-                }
-                read_exact_body(r, size, &mut body)?;
-                if !read_line(r, &mut budget)?.is_empty() {
-                    return Err(Error::Transport("chunk not followed by CRLF".into()));
-                }
-            }
-        } else if let Some(len) = headers.get("content-length") {
-            let len: usize = len
-                .parse()
-                .map_err(|_| Error::Transport(format!("bad content-length `{len}`")))?;
-            if len > max_body {
-                return Err(Error::Transport(format!(
-                    "response body over {max_body} bytes"
-                )));
-            }
-            read_exact_body(r, len, &mut body)?;
+        let body = if req.method == Method::Head {
+            Vec::new()
         } else {
-            keep_alive = false;
-            r.take(max_body as u64 + 1)
-                .read_to_end(&mut body)
-                .map_err(|e| Error::Transport(e.to_string()))?;
-            if body.len() > max_body {
-                return Err(Error::Transport(format!(
-                    "response body over {max_body} bytes"
-                )));
-            }
-        }
-    }
-    Ok((
-        HttpResponse {
-            status,
+            let limit = u64::try_from(self.options.max_body).unwrap_or(u64::MAX);
+            response
+                .body_mut()
+                .with_config()
+                .limit(limit)
+                .read_to_vec()
+                .map_err(transport)?
+        };
+        Ok(HttpResponse {
+            status: response.status().as_u16(),
             headers,
             body,
-        },
-        keep_alive,
-    ))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -351,7 +182,11 @@ mod tests {
         assert_eq!(resp.headers.get("etag"), Some("\"e\""));
         let seen = server.join().unwrap();
         assert!(seen[0].starts_with("GET /b/k HTTP/1.1\r\n"));
-        assert!(seen[0].contains(&format!("Host: {addr}\r\n")));
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .contains(&format!("host: {addr}\r\n"))
+        );
     }
 
     #[test]
@@ -383,7 +218,11 @@ mod tests {
         t.send(&req).unwrap();
         // Assert
         let seen = server.join().unwrap();
-        assert!(seen[0].contains("Content-Length: 7\r\n"));
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .contains("content-length: 7\r\n")
+        );
         assert!(seen[0].ends_with("\r\n\r\npayload"));
     }
 
@@ -418,14 +257,30 @@ mod tests {
     }
 
     #[test]
-    fn refuses_request_when_scheme_is_https() {
+    fn speaks_tls_when_scheme_is_https() {
         // Arrange
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut first = [0u8; 1];
+            stream.read_exact(&mut first).unwrap();
+            first[0]
+        });
         let mut t = StdTransport::new(StdTransportOptions::default());
-        let req = HttpRequest::new(Method::Get, Url::parse("https://127.0.0.1/").unwrap());
+        let req = HttpRequest::new(
+            Method::Get,
+            Url::parse(&format!("https://{addr}/")).unwrap(),
+        );
         // Act
         let result = t.send(&req);
         // Assert
-        assert!(matches!(result, Err(crate::Error::Unsupported(_))));
+        assert!(matches!(result, Err(crate::Error::Transport(_))));
+        assert_eq!(
+            server.join().unwrap(),
+            0x16,
+            "expected a TLS handshake record"
+        );
     }
 
     #[test]

@@ -26,6 +26,9 @@ aws-sigv4 = { workspace = true }
 aws-credential-types = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { workspace = true }
+
 [features]
 default = []
 # Exposes `bucketkeep::testing` (an in-memory S3-compatible server) to downstream tests.

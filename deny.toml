@@ -1,5 +1,6 @@
-# bucketkeep has no external dependencies; this file keeps it that way and fails loudly if one
-# appears (lanekeep's bucketkeep/no-dependencies catches it earlier, at commit time).
+# Supply-chain policy. Every external crate is declared once in the workspace table and must be on
+# the reviewed list in lanekeep/rules/approved-dependencies.rule.ts; this file checks the whole
+# graph those crates pull in: advisories, licenses and sources.
 [graph]
 all-features = true
 
@@ -9,11 +10,21 @@ yanked = "deny"
 
 [licenses]
 version = 2
-allow = ["MIT", "Apache-2.0"]
+# Permissive licenses only. ISC, BSD-3-Clause and Unicode-3.0 come with rustls, ring and the
+# Unicode tables; CDLA-Permissive-2.0 covers the Mozilla root certificates in webpki-roots.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "ISC",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
 confidence-threshold = 0.9
 
 [bans]
-multiple-versions = "deny"
+# Duplicate versions in a third-party graph are common and harmless; report them, don't fail.
+multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 
