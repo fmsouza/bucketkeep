@@ -26,6 +26,7 @@ pub mod import;
 pub mod namespace;
 mod persist;
 pub mod replica;
+pub mod resolver;
 pub mod state;
 
 pub use batch::Batch;
@@ -34,6 +35,7 @@ pub use clients::{ClientInfo, ClientRecord};
 pub use import::{ImportContent, ImportEntry, ImportOutcome, ImportReport, ImportStatus};
 pub use namespace::namespaces;
 pub use replica::{Choice, Entry, PutOptions, Replica, ReplicaOptions, SyncReport};
+pub use resolver::{ConflictContext, ConflictResolver, Decision, ExtraWrite, Resolvers, Settled};
 #[cfg(not(target_arch = "wasm32"))]
 pub use state::FileStateStore;
 pub use state::{MemoryStateStore, StateStore};

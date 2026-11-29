@@ -182,6 +182,46 @@ impl State {
             .collect()
     }
 
+    /// The newest revision both of `heads` descend from, if the history holds one: the base of a
+    /// three-way merge. Among several candidates that are not ancestors of each other, the last
+    /// writer (by clock, then client) is picked, so every replica names the same base.
+    pub fn common_ancestor(&self, heads: &[RevId]) -> Option<&Revision> {
+        let mut shared: Option<BTreeSet<&RevId>> = None;
+        for head in heads {
+            let ancestors = self.ancestors_of(std::iter::once(head));
+            shared = Some(match shared {
+                None => ancestors,
+                Some(s) => s.intersection(&ancestors).copied().collect(),
+            });
+        }
+        let shared = shared?;
+        // A candidate that another candidate descends from is not the nearest one.
+        let covered = self.ancestors_of(shared.iter().copied());
+        shared
+            .into_iter()
+            .filter(|id| !covered.contains(id))
+            .filter_map(|id| self.revisions.get(id))
+            .max_by(|a, b| lww_order(a, b))
+    }
+
+    /// Every revision strictly above `starts` in the history, by id.
+    fn ancestors_of<'a>(&'a self, starts: impl Iterator<Item = &'a RevId>) -> BTreeSet<&'a RevId> {
+        let mut seen: BTreeSet<&RevId> = BTreeSet::new();
+        let mut stack: Vec<&RevId> = starts
+            .filter_map(|id| self.revisions.get(id))
+            .flat_map(|r| r.parents.iter())
+            .collect();
+        while let Some(id) = stack.pop() {
+            if !self.revisions.contains_key(id) || !seen.insert(id) {
+                continue;
+            }
+            if let Some(r) = self.revisions.get(id) {
+                stack.extend(r.parents.iter());
+            }
+        }
+        seen
+    }
+
     /// Every revision of `path`, newest first.
     pub fn history(&self, path: &LogicalPath) -> Vec<&Revision> {
         let mut out: Vec<&Revision> = self
@@ -333,5 +373,53 @@ mod tests {
         // Assert
         let revs: Vec<&RevId> = s.history(&a.path).iter().map(|r| &r.rev).collect();
         assert_eq!(revs, [&b.rev, &a.rev]);
+    }
+
+    #[test]
+    fn finds_nearest_shared_revision_when_history_forks() {
+        // Arrange
+        let a = file("c1", 1, "p", b"1", &[]);
+        let b = file("c1", 2, "p", b"2", &[&a]);
+        let c = file("c1", 3, "p", b"3", &[&b]);
+        let d = file("c2", 4, "p", b"4", &[&b]);
+        let mut s = State::default();
+        for (n, r) in [&a, &b, &c, &d].into_iter().enumerate() {
+            s.apply(&commit(r.client.as_str(), n as u64 + 1, vec![r.clone()]));
+        }
+        // Act
+        let base = s.common_ancestor(&[c.rev.clone(), d.rev.clone()]);
+        // Assert
+        assert_eq!(base.map(|r| &r.rev), Some(&b.rev));
+    }
+
+    #[test]
+    fn finds_nothing_when_heads_share_no_history() {
+        // Arrange
+        let a = file("c1", 1, "p", b"1", &[]);
+        let b = file("c2", 2, "p", b"2", &[]);
+        let mut s = State::default();
+        s.apply(&commit("c1", 1, vec![a.clone()]));
+        s.apply(&commit("c2", 1, vec![b.clone()]));
+        // Act
+        let base = s.common_ancestor(&[a.rev, b.rev]);
+        // Assert
+        assert!(base.is_none());
+    }
+
+    #[test]
+    fn finds_shared_revision_when_three_heads_fork_from_it() {
+        // Arrange
+        let a = file("c1", 1, "p", b"1", &[]);
+        let x = file("c1", 2, "p", b"x", &[&a]);
+        let y = file("c2", 3, "p", b"y", &[&a]);
+        let z = file("c3", 4, "p", b"z", &[&a]);
+        let mut s = State::default();
+        for (n, r) in [&a, &x, &y, &z].into_iter().enumerate() {
+            s.apply(&commit(r.client.as_str(), n as u64 + 1, vec![r.clone()]));
+        }
+        // Act
+        let base = s.common_ancestor(&[x.rev, y.rev, z.rev]);
+        // Assert
+        assert_eq!(base.map(|r| &r.rev), Some(&a.rev));
     }
 }

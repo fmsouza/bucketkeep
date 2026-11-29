@@ -87,6 +87,23 @@ are freed before the engine starts). Whole saves serialise the state one revisio
 still build the full text. Listing, `stat` under a manual policy and conflict scans walk every
 path. Compaction with a retention policy is what shrinks it.
 
+## Conflict resolution
+
+Without a resolver, a pull settles conflicts by `policy` (`sync/conflict.rs`). With
+`ReplicaOptions::resolver` (`sync/resolver.rs`), `Replica::settle` takes the resolver out of the
+options, and for every conflict it has not already settled builds a `ConflictContext` (the heads,
+the nearest common ancestor from `State::common_ancestor`, and a reader that goes through
+`content_of`), asks, and turns the `Decision` into revisions in `carry_out`. `Keep` and `Delete`
+compare with the head the fold shows (`winner(heads, prefer_edit)`) and write only when it
+differs; `Write` and `KeepBoth` always write. Every settlement revision names all the heads as
+parents, and extra writes are skipped when their path already shows that content. Everything goes
+through one `stage` call, so it reaches the change tracker (as part of the pull's batch), the
+incremental persistence and the push like any other write. A conflict settled without a write
+stays a fork in the fold, so `settled_heads` (in memory) records which heads were decided: the
+resolver is not asked again while they stay the same, and `Replica::conflicts` lists only what
+was deferred. Routing (`Resolvers`) is plain glob matching over the path; `**` is a whole folder
+level, `*` and `?` stay inside one.
+
 ## Change reporting
 
 A pull folds revisions through `Replica::fold`, which notes, the first time a batch touches a path,
@@ -95,7 +112,8 @@ settlement, so copies and merges are part of it) only the touched paths are comp
 they show now: the work is proportional to the changed paths. A path that shows the same
 thing as before is dropped; a rename's delete is folded into the destination's `Moved`; the
 rest is sorted by (hlc, client, rev, path), so every replica lists the same changes the same way.
-Settlement writes reach the tracker through `apply_resolution`, the one place that stages them.
+Settlement writes reach the tracker through `apply_resolution` and `carry_out`, the places that
+stage them.
 
 The result goes two places: `SyncReport::changes` and the feed in the local state
 (`sync/changes.rs`). The feed is local rather than derived from the journals because compaction

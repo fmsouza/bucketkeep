@@ -359,6 +359,74 @@ fn settles_conflict_when_manual_choice_is_sent() {
 }
 
 #[test]
+fn deletes_when_routed_policy_prefers_delete_and_reports_the_decision() {
+    // Arrange
+    let (mut api, _) = api();
+    let routed = r#","options":{"resolvers":{"routes":[{"glob":"photos/*/deleted","resolver":"prefer_delete"}],"fallback":"lww"}}"#;
+    let a = open(&mut api, "a", routed);
+    let b = open(&mut api, "b", routed);
+    let step = |api: &mut Api, op: &str, args: String| ok(&call(api, op, &args)).clone();
+    step(
+        &mut api,
+        "replica.put",
+        format!(
+            r#"{{"handle":{a},"path":"photos/p1/deleted","data_b64":"{}"}}"#,
+            base64::encode(b"1")
+        ),
+    );
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{a}}}"#));
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{b}}}"#));
+    step(
+        &mut api,
+        "replica.delete",
+        format!(r#"{{"handle":{b},"path":"photos/p1/deleted"}}"#),
+    );
+    step(
+        &mut api,
+        "replica.put",
+        format!(
+            r#"{{"handle":{a},"path":"photos/p1/deleted","data_b64":"{}"}}"#,
+            base64::encode(b"2")
+        ),
+    );
+    // Act
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{b}}}"#));
+    let report = step(&mut api, "replica.sync", format!(r#"{{"handle":{a}}}"#));
+    step(&mut api, "replica.sync", format!(r#"{{"handle":{b}}}"#));
+    let listing = step(
+        &mut api,
+        "replica.list",
+        format!(r#"{{"handle":{a},"prefix":"photos"}}"#),
+    );
+    // Assert
+    let settled = report.get("settled").and_then(Value::as_array).unwrap();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(
+        settled[0].get("path").and_then(Value::as_str),
+        Some("photos/p1/deleted")
+    );
+    assert_eq!(
+        settled[0].get("decision").and_then(Value::as_str),
+        Some("delete")
+    );
+    assert!(listing.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn refuses_options_when_resolver_name_is_unknown() {
+    // Arrange
+    let (mut api, _) = api();
+    let args = format!(
+        r#"{{"config":{},"options":{{"resolvers":{{"fallback":"merge_everything"}}}}}}"#,
+        config("a")
+    );
+    // Act
+    let v = call(&mut api, "replica.open", &args);
+    // Assert
+    assert_eq!(err_kind(&v), "invalid_input");
+}
+
+#[test]
 fn hides_secret_when_open_fails() {
     // Arrange
     let (mut api, _) = api();

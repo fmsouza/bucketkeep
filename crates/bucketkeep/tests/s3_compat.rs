@@ -151,13 +151,13 @@ fn converges_two_replicas_when_server_is_s3_compatible() {
     // Arrange
     let Some(s) = server() else { return };
     let bucket = fresh_bucket(&s);
-    let opts = ReplicaOptions {
+    let opts = || ReplicaOptions {
         policy: Policy::KeepBoth,
         inline_max: 64,
         ..ReplicaOptions::default()
     };
-    let mut a = replica(&s, "a", &bucket, opts.clone());
-    let mut b = replica(&s, "b", &bucket, opts);
+    let mut a = replica(&s, "a", &bucket, opts());
+    let mut b = replica(&s, "b", &bucket, opts());
     let big = bytes(300_000, 3);
     a.put("docs/big.bin", &big, PutOptions::default()).unwrap();
     a.put("docs/shared.txt", b"base", PutOptions::default())
@@ -192,16 +192,16 @@ fn reads_back_encrypted_data_when_another_replica_has_the_key() {
     // Arrange
     let Some(s) = server() else { return };
     let bucket = fresh_bucket(&s);
-    let opts = ReplicaOptions {
+    let opts = || ReplicaOptions {
         encryption: Some(EncryptionKey::from_bytes([5u8; 32])),
         ..ReplicaOptions::default()
     };
-    let mut a = replica(&s, "a", &bucket, opts.clone());
+    let mut a = replica(&s, "a", &bucket, opts());
     // Act
     a.put("secret/plan.txt", b"top secret", PutOptions::default())
         .unwrap();
     a.sync().unwrap();
-    let mut b = replica(&s, "b", &bucket, opts);
+    let mut b = replica(&s, "b", &bucket, opts());
     b.sync().unwrap();
     // Assert
     assert_eq!(b.get("secret/plan.txt").unwrap(), b"top secret");

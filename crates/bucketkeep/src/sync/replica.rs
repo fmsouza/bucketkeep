@@ -13,10 +13,11 @@ use super::changes::{Change, Cursor, Feed, Origin, Tracker, visible_of};
 use super::clients::ClientInfo;
 use super::conflict::{self, Policy, Resolution};
 use super::envelope::{EncryptionKey, Keys};
-use super::fold::{Conflict, State, equivalent};
+use super::fold::{Conflict, State, equivalent, winner};
 use super::ids::IMPORTED_REV_BASE;
 use super::oplog::OpLog;
 use super::record::is_hash;
+use super::resolver::{ConflictContext, ConflictResolver, Decision, ExtraWrite, Settled};
 use super::snapshot::Snapshot;
 use super::{
     ChunkParams, ClientId, Commit, Hlc, Kind, LogicalPath, MAX_REVISIONS_PER_COMMIT, RevId,
@@ -32,14 +33,21 @@ pub const DEFAULT_CHANGE_FEED_LIMIT: usize = 10_000;
 const BLOB_REFRESH_MS: u64 = super::maintenance::MIN_GC_GRACE_MS / 2;
 
 /// How a replica behaves.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaOptions {
     /// Namespace inside the bucket (`""` for the bucket root).
     pub prefix: String,
-    /// How conflicts are settled.
+    /// How conflicts are settled when no `resolver` is installed.
     pub policy: Policy,
-    /// Whether an edit beats a concurrent delete.
+    /// Whether an edit beats a concurrent delete. With a `resolver`, this only decides what a
+    /// path shows while a conflict stays open, and whether a decision that agrees with it needs
+    /// no write (see [`super::resolver`]).
     pub prefer_edit: bool,
+    /// The app's own conflict resolution. When set, a pull asks it about every conflict and
+    /// `policy` is not used; `None` settles conflicts by `policy` and `prefer_edit` alone.
+    /// Build one with [`Resolvers`](super::Resolvers) and the built-in resolvers in
+    /// [`super::resolver`]. A resolver must be deterministic (see that module), and each replica
+    /// owns its own: options holding one cannot be cloned.
+    pub resolver: Option<Box<dyn ConflictResolver>>,
     /// Content up to this many bytes is stored in the journal record itself.
     pub inline_max: usize,
     /// Chunk sizes for larger content.
@@ -68,12 +76,32 @@ pub struct ReplicaOptions {
     pub change_feed_limit: usize,
 }
 
+impl std::fmt::Debug for ReplicaOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplicaOptions")
+            .field("prefix", &self.prefix)
+            .field("policy", &self.policy)
+            .field("prefer_edit", &self.prefer_edit)
+            .field("resolver", &self.resolver.is_some())
+            .field("inline_max", &self.inline_max)
+            .field("chunk_params", &self.chunk_params)
+            .field("encryption", &self.encryption.is_some())
+            .field("oplog", &self.oplog)
+            .field("mirror", &self.mirror)
+            .field("skip_damaged", &self.skip_damaged)
+            .field("client_info", &self.client_info)
+            .field("change_feed_limit", &self.change_feed_limit)
+            .finish()
+    }
+}
+
 impl Default for ReplicaOptions {
     fn default() -> Self {
         Self {
             prefix: String::new(),
             policy: Policy::LastWriterWins,
             prefer_edit: true,
+            resolver: None,
             inline_max: 4096,
             chunk_params: ChunkParams::default(),
             encryption: None,
@@ -142,10 +170,14 @@ pub struct SyncReport {
     pub pulled: usize,
     /// Commits written.
     pub pushed: usize,
-    /// Conflicts settled by the policy.
+    /// Conflicts settled by the policy or the resolver.
     pub conflicts_resolved: usize,
     /// Conflicts left for the app.
     pub conflicts_open: usize,
+    /// What the installed resolver decided in this pull, once per conflict (a conflict it
+    /// settled without writing is not reported again while its heads stay the same). Empty
+    /// without a resolver and for [`Decision::Defer`].
+    pub settled: Vec<Settled>,
     /// Clients whose clocks are more than a day ahead of the server (not followed).
     pub skewed: Vec<ClientId>,
     /// `(client, seq)` journal entries that were missing or unreadable (retried next pull).
@@ -244,6 +276,10 @@ pub struct Replica<T: Transport, S: StateStore> {
     pub(super) client_written: Option<ClientInfo>,
     /// The batch of revisions being folded, while one is (see [`Replica::begin_batch`]).
     tracker: Option<Tracker>,
+    /// Conflicts the resolver settled, by the heads it settled. A conflict settled without a
+    /// write stays a fork in the fold, and this is what keeps it from being decided and
+    /// reported again. Kept in memory: after a restart it is decided once more.
+    settled_heads: BTreeMap<LogicalPath, Vec<RevId>>,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -566,6 +602,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             batch: None,
             client_written: None,
             tracker: None,
+            settled_heads: BTreeMap::new(),
         };
         let found = r.check_format()?;
         r.bind_namespace(found)?;
@@ -1310,8 +1347,17 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(id)
     }
 
-    /// Open conflicts (always empty under last-writer-wins, which settles them on read).
+    /// Open conflicts. Always empty under last-writer-wins, which settles them on read; with a
+    /// resolver, the ones it deferred (see [`Decision::Defer`]).
     pub fn conflicts(&self) -> Vec<Conflict> {
+        if self.opts.resolver.is_some() {
+            return self
+                .state
+                .conflicts()
+                .into_iter()
+                .filter(|c| self.settled_heads.get(&c.path) != Some(&c.heads))
+                .collect();
+        }
         match self.opts.policy {
             Policy::LastWriterWins => Vec::new(),
             _ => self.state.conflicts(),
@@ -1323,6 +1369,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// reaches the change tracker once: as part of the pull's batch when a pull settles it
     /// (`Origin::Remote`), or as its own `Origin::Local` batch when the app resolves it.
     fn apply_resolution(&mut self, res: &Resolution) -> Result<()> {
+        let out = self.resolution_revisions(res)?;
+        self.stage(out)
+    }
+
+    /// The revisions that settle `res`: a copy per loser, then the merge.
+    fn resolution_revisions(&mut self, res: &Resolution) -> Result<Vec<Revision>> {
         let mut out = Vec::new();
         for (loser, copy_path) in &res.copies {
             let Some(template) = self.state.get(loser).cloned() else {
@@ -1339,7 +1391,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 .ok_or_else(|| Error::NotFound(res.winner.to_string()))?;
             out.push(self.derive(&res.path, &winner, res.parents.clone()));
         }
-        self.stage(out)
+        Ok(out)
     }
 
     /// Settle the conflict at `path`.
@@ -1605,7 +1657,203 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
+    /// Ask the installed resolver about every conflict it has not settled yet, and stage what
+    /// its decisions write. The resolver is out of the options while it runs, and back in them
+    /// however it ends.
+    fn settle_with(
+        &mut self,
+        resolver: &mut dyn ConflictResolver,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let conflicts = self.state.conflicts();
+        self.settled_heads
+            .retain(|p, heads| conflicts.iter().any(|c| c.path == *p && c.heads == *heads));
+        for conflict in conflicts {
+            if self.settled_heads.get(&conflict.path) == Some(&conflict.heads) {
+                continue;
+            }
+            // An earlier decision's extra write may have landed on this path since the
+            // conflicts were listed: decide on the heads as they are now.
+            let heads: Vec<Revision> = self
+                .state
+                .heads(&conflict.path)
+                .into_iter()
+                .cloned()
+                .collect();
+            let head_ids: Vec<RevId> = heads.iter().map(|h| h.rev.clone()).collect();
+            if head_ids != conflict.heads
+                && !self
+                    .state
+                    .conflicts()
+                    .iter()
+                    .any(|c| c.path == conflict.path)
+            {
+                continue;
+            }
+            let conflict = Conflict {
+                path: conflict.path,
+                heads: head_ids,
+            };
+            let base = self.state.common_ancestor(&conflict.heads).cloned();
+            let decision = {
+                let mut read = |id: &RevId| self.read_head(id);
+                let ctx = ConflictContext::new(&conflict.path, &heads, base.as_ref(), &mut read)?;
+                resolver.resolve(&ctx)?
+            };
+            self.log_engine("settle", conflict.path.as_str());
+            match self.carry_out(&conflict.path, &heads, decision)? {
+                Some(settled) => {
+                    self.settled_heads
+                        .insert(conflict.path.clone(), conflict.heads.clone());
+                    report.conflicts_resolved += 1;
+                    report.settled.push(settled);
+                }
+                None => report.conflicts_open += 1,
+            }
+        }
+        Ok(())
+    }
+
+    /// A file head's content, for a resolver.
+    fn read_head(&mut self, id: &RevId) -> Result<Vec<u8>> {
+        let rev = self
+            .state
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(id.to_string()))?;
+        if rev.kind != Kind::File {
+            return Err(Error::invalid("content", "that revision is not a file"));
+        }
+        self.content_of(&rev)
+    }
+
+    /// Stage the writes of one decision on the conflict at `path` (whose heads are `heads`) in
+    /// one go, and say what was settled; `None` when the decision leaves the conflict open.
+    fn carry_out(
+        &mut self,
+        path: &LogicalPath,
+        heads: &[Revision],
+        decision: Decision,
+    ) -> Result<Option<Settled>> {
+        let (core, extras) = decision.clone().split();
+        let mut out = self.extra_revisions(path, extras)?;
+        let refs: Vec<&Revision> = heads.iter().collect();
+        let local = winner(&refs, self.opts.prefer_edit)
+            .ok_or_else(|| Error::invalid("resolve", "a conflict has heads"))?;
+        let winner_id = match core {
+            Decision::Defer => {
+                self.stage(out)?;
+                return Ok(None);
+            }
+            Decision::Keep(rev) => {
+                let kept = heads
+                    .iter()
+                    .find(|h| h.rev == rev)
+                    .ok_or_else(|| Error::invalid("resolve", "that revision is not a head"))?;
+                if !equivalent(kept, local) {
+                    out.push(self.derive(
+                        path,
+                        kept,
+                        heads.iter().map(|h| h.rev.clone()).collect(),
+                    ));
+                }
+                rev
+            }
+            Decision::Delete => {
+                if local.kind == Kind::Tombstone {
+                    local.rev.clone()
+                } else {
+                    let r = self.blank(path, Kind::Tombstone, &PutOptions::default());
+                    let id = r.rev.clone();
+                    out.push(r);
+                    id
+                }
+            }
+            Decision::Write(data) => {
+                // The merge keeps the attributes of the head a reader would see.
+                let model = winner(&refs, true).unwrap_or(local);
+                let opts = PutOptions {
+                    mtime_ms: Some(model.mtime_ms),
+                    mode: model.mode,
+                    meta: model.meta.clone(),
+                };
+                let mut r = self.blank(path, Kind::File, &opts);
+                self.attach_content(&mut r, &data)?;
+                let id = r.rev.clone();
+                out.push(r);
+                id
+            }
+            Decision::KeepBoth => {
+                let conflict = Conflict {
+                    path: path.clone(),
+                    heads: heads.iter().map(|h| h.rev.clone()).collect(),
+                };
+                let res = conflict::plan(
+                    &conflict,
+                    &self.state,
+                    Policy::KeepBoth,
+                    self.opts.prefer_edit,
+                )
+                .ok_or_else(|| Error::invalid("resolve", "a conflict has heads"))?;
+                out.extend(self.resolution_revisions(&res)?);
+                res.winner
+            }
+            Decision::With(..) => return Err(Error::invalid("resolve", "nested decision")),
+        };
+        self.stage(out)?;
+        Ok(Some(Settled {
+            path: path.clone(),
+            decision,
+            losers: heads
+                .iter()
+                .map(|h| h.rev.clone())
+                .filter(|r| *r != winner_id)
+                .collect(),
+            winner: winner_id,
+        }))
+    }
+
+    /// The revisions for a decision's extra writes, leaving out any whose path already shows
+    /// that content.
+    fn extra_revisions(
+        &mut self,
+        conflicted: &LogicalPath,
+        extras: Vec<ExtraWrite>,
+    ) -> Result<Vec<Revision>> {
+        let mut seen = BTreeSet::new();
+        for e in &extras {
+            if e.path == *conflicted {
+                return Err(Error::invalid(
+                    "resolve",
+                    "an extra write cannot target the conflicted path",
+                ));
+            }
+            if !seen.insert(e.path.clone()) {
+                return Err(Error::invalid("resolve", "two extra writes at one path"));
+            }
+        }
+        let mut out = Vec::new();
+        for e in extras {
+            let id = self.content_id(&e.data);
+            let shown = self
+                .live(&e.path)
+                .is_some_and(|r| r.kind == Kind::File && r.content_hash.as_deref() == Some(&id));
+            if shown {
+                continue;
+            }
+            let mut r = self.blank(&e.path, Kind::File, &PutOptions::default());
+            self.attach_content(&mut r, &e.data)?;
+            out.push(r);
+        }
+        Ok(out)
+    }
+
     fn settle(&mut self, report: &mut SyncReport) -> Result<()> {
+        if let Some(mut resolver) = self.opts.resolver.take() {
+            let result = self.settle_with(resolver.as_mut(), report);
+            self.opts.resolver = Some(resolver);
+            return result;
+        }
         let conflicts = self.state.conflicts();
         match self.opts.policy {
             Policy::Manual => report.conflicts_open = conflicts.len(),
