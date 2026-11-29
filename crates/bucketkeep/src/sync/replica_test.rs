@@ -9,6 +9,7 @@ use crate::time::FixedClock;
 
 const T0: u64 = 1_764_400_000_000;
 const DAY: u64 = 86_400_000;
+const HOUR: u64 = 3_600_000;
 
 struct Net {
     server: MemoryS3,
@@ -429,27 +430,62 @@ fn continues_own_journal_when_local_state_is_lost() {
 fn ignores_future_clock_when_hlc_is_two_days_ahead_of_server() {
     // Arrange
     let net = net();
+    let future = Hlc {
+        physical_ms: T0 + 2 * DAY,
+        logical: 0,
+    };
+    let mut forged = crate::sync::testkit::file("a", 1, "p", b"from the future", &[]);
+    forged.hlc = future;
+    forged.rev = RevId::new(future, &forged.client, 1);
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/journal/a/0000000000000001.json",
+        crate::sync::testkit::commit("a", 1, vec![forged])
+            .to_json()
+            .into_bytes(),
+    );
+    let mut b = open(&net, "b");
+    // Act
+    let report = b.sync().unwrap();
+    let rev = b.put("p", b"now", PutOptions::default()).unwrap();
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(report.skewed, [ClientId::new("a").unwrap()]);
+    let (hlc, _, _) = rev.parts().unwrap();
+    assert!(hlc.physical_ms < T0 + DAY, "b's clock followed a's");
+    assert_eq!(b.get("p").unwrap(), b"now");
+}
+
+#[test]
+fn keeps_later_edit_when_the_other_writer_clock_runs_two_days_ahead() {
+    // Arrange
+    let net = net();
     let ahead = Arc::new(FixedClock::new(T0 + 2 * DAY));
     let mut a = Replica::open(
-        s3(&net, "a", ahead),
+        s3(&net, "a", ahead.clone()),
         ReplicaOptions::default(),
         MemoryStateStore::new(),
     )
     .unwrap();
     let mut b = open(&net, "b");
-    a.put("p", b"from the future", PutOptions::default())
-        .unwrap();
+    a.put("p", b"base", PutOptions::default()).unwrap();
     a.sync().unwrap();
+    b.sync().unwrap();
+    net.clock.advance(HOUR);
+    ahead.advance(HOUR);
+    a.put("p", b"earlier edit on a", PutOptions::default())
+        .unwrap();
+    net.clock.advance(10 * HOUR);
+    ahead.advance(10 * HOUR);
+    b.put("p", b"later edit on b", PutOptions::default())
+        .unwrap();
     // Act
-    let report = b.sync().unwrap();
-    let rev = b.put("p", b"now", PutOptions::default()).unwrap();
+    a.sync().unwrap();
     b.sync().unwrap();
     a.sync().unwrap();
     // Assert
-    assert_eq!(report.skewed, [ClientId::new("a").unwrap()]);
-    let (hlc, _, _) = rev.parts().unwrap();
-    assert!(hlc.physical_ms < T0 + DAY, "b's clock followed a's");
-    assert_eq!(a.get("p").unwrap(), b"now");
+    assert_eq!(b.get("p").unwrap(), b"later edit on b");
+    assert_eq!(a.get("p").unwrap(), b"later edit on b");
 }
 
 #[test]

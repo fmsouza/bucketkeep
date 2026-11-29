@@ -586,11 +586,13 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(false)
     }
 
+    /// The time new revisions carry: the server's clock (kept current with the local clock's
+    /// elapsed time) once a response has shown it, so a local clock that runs fast or slow
+    /// cannot decide last-writer-wins; the local clock until then.
     pub(super) fn now_ms(&self) -> u64 {
         self.s3
-            .clock()
-            .now_ms()
-            .max(self.s3.server_time_ms().unwrap_or(0))
+            .server_time_ms()
+            .unwrap_or_else(|| self.s3.clock().now_ms())
     }
 
     fn next_rev(&mut self) -> (RevId, Hlc) {
