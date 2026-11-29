@@ -17,11 +17,14 @@ use crate::http::Transport;
 use crate::sync::reconcile::hash_hex;
 use crate::sync::{
     BaseEntry, BaseIndex, Entry, Hlc, Kind, LocalEntry, LogicalPath, PutOptions, RESERVED_ROOT,
-    Replica, StateStore, SyncPlan, conflict_copy_name,
+    Replica, StateStore, SyncPlan,
 };
 use crate::{Error, Result};
 
 /// Prefix of the temporary files downloads write first (scans skip them).
+/// How many numbered conflict-copy names to try before giving up.
+const MAX_COPY_ATTEMPTS: u32 = 1_000;
+
 pub const TEMP_PREFIX: &str = ".bk-tmp-";
 
 /// A scanned tree.
@@ -445,17 +448,23 @@ impl<T: Transport, S: StateStore> Applier<'_, T, S> {
         Ok(())
     }
 
+    /// A conflict-copy name that neither the disk nor the replica uses yet.
     fn copy_name(&mut self, path: &LogicalPath) -> Result<LogicalPath> {
-        let now = self.replica.s3().clock().now_ms();
+        let now = Hlc {
+            physical_ms: self.replica.s3().clock().now_ms(),
+            logical: 0,
+        };
         let client = self.replica.client_id().clone();
-        conflict_copy_name(
-            path,
-            &client,
-            Hlc {
-                physical_ms: now,
-                logical: 0,
-            },
-        )
+        for n in 1..=MAX_COPY_ATTEMPTS {
+            let name = crate::sync::conflict::copy_name(path, &client, now, n)?;
+            let on_disk = resolve(self.root, &name).is_ok_and(|f| fs::symlink_metadata(f).is_ok());
+            if !on_disk && self.replica.stat(name.as_str()).is_none() {
+                return Ok(name);
+            }
+        }
+        Err(Error::Conflict(format!(
+            "no free conflict-copy name for {path}"
+        )))
     }
 
     fn conflict(&mut self, path: &LogicalPath, keep_local_at_path: bool) -> Result<()> {

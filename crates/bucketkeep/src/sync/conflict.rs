@@ -45,7 +45,12 @@ fn floor_char_boundary(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-fn copy_name(path: &LogicalPath, client: &ClientId, hlc: Hlc, n: u32) -> Result<LogicalPath> {
+pub(crate) fn copy_name(
+    path: &LogicalPath,
+    client: &ClientId,
+    hlc: Hlc,
+    n: u32,
+) -> Result<LogicalPath> {
     let c = Timestamp::from_ms(hlc.physical_ms).to_civil();
     let counter = if n > 1 {
         format!(" {n}")

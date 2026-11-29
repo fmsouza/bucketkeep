@@ -360,3 +360,41 @@ fn leaves_local_file_alone_when_a_new_download_would_replace_it() {
     assert!(report.skipped.iter().any(|(p, _)| p.as_str() == "n.txt"));
     assert!(base.get(&LogicalPath::new("n.txt").unwrap()).is_none());
 }
+
+#[test]
+fn keeps_existing_file_when_a_conflict_copy_name_is_taken() {
+    // Arrange
+    let net = net();
+    let two = tree("copy-taken");
+    let mut a = replica(&net, "a");
+    let mut b = replica(&net, "b");
+    let mut base = BaseIndex::default();
+    a.put("f.txt", b"base", crate::sync::PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    sync_tree(&two, &mut b, &mut base).unwrap();
+    write(&two, "f.txt", b"local edit");
+    a.put("f.txt", b"remote edit", crate::sync::PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let taken = crate::sync::conflict_copy_name(
+        &LogicalPath::new("f.txt").unwrap(),
+        b.client_id(),
+        crate::sync::Hlc {
+            physical_ms: T0,
+            logical: 0,
+        },
+    )
+    .unwrap();
+    write(&two, taken.as_str(), b"earlier copy");
+    // Act
+    sync_tree(&two, &mut b, &mut base).unwrap();
+    // Assert
+    let all = files(&two);
+    assert!(
+        all.contains(&(taken.to_string(), b"earlier copy".to_vec())),
+        "{all:?}"
+    );
+    assert!(all.iter().any(|(_, d)| d == b"local edit"), "{all:?}");
+    assert_eq!(fs::read(two.join("f.txt")).unwrap(), b"remote edit");
+}
