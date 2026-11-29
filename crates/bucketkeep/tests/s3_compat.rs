@@ -9,6 +9,7 @@
 )]
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bucketkeep::http::{HttpRequest, Method, StdTransport, StdTransportOptions, Transport, Url};
 use bucketkeep::s3::{
@@ -19,6 +20,7 @@ use bucketkeep::sync::{
     PutOptions, Replica, ReplicaOptions,
 };
 use bucketkeep::time::{Clock, SystemClock};
+use bucketkeep::{CancelToken, Phase, ProgressEvent};
 
 struct Server {
     endpoint: String,
@@ -246,4 +248,69 @@ fn imports_history_once_when_two_replicas_race_on_a_real_server() {
     assert_eq!(a.state().len(), 40);
     assert_eq!(b.state().len(), 40);
     assert!(a.state().conflicts().is_empty());
+}
+
+#[test]
+fn streams_a_file_with_progress_when_server_is_s3_compatible() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&steps);
+    let opts = ReplicaOptions::default().with_progress(Arc::new(move |e: &ProgressEvent| {
+        if e.op == "put_reader" {
+            sink.lock().unwrap().push(e.done);
+        }
+    }));
+    let mut a = replica(&s, "a", &bucket, opts);
+    let big = bytes(3_000_000, 9);
+    // Act
+    a.put_reader(
+        "videos/big.bin",
+        &mut &big[..],
+        big.len() as u64,
+        PutOptions::default(),
+    )
+    .unwrap();
+    a.sync().unwrap();
+    let mut out = Vec::new();
+    let mut b = replica(&s, "b", &bucket, ReplicaOptions::default());
+    b.sync().unwrap();
+    b.get_to("videos/big.bin", &mut out).unwrap();
+    // Assert
+    assert_eq!(out, big);
+    let steps = steps.lock().unwrap();
+    assert_eq!(steps.first(), Some(&0));
+    assert_eq!(steps.last(), Some(&(big.len() as u64)));
+    assert!(steps.len() > 2, "{steps:?}");
+}
+
+#[test]
+fn resumes_without_duplicating_commits_when_a_sync_is_cancelled() {
+    // Arrange
+    let Some(s) = server() else { return };
+    let bucket = fresh_bucket(&s);
+    let cancel = CancelToken::new();
+    let raiser = cancel.clone();
+    let opts = ReplicaOptions::default()
+        .with_cancel(cancel.clone())
+        .with_progress(Arc::new(move |e: &ProgressEvent| {
+            if e.phase == Phase::PushCommit && e.done == 0 && e.path.contains("/journal/") {
+                raiser.cancel();
+            }
+        }));
+    let mut a = replica(&s, "a", &bucket, opts);
+    a.put("note.txt", b"hello", PutOptions::default()).unwrap();
+    // Act
+    let stopped = a.sync();
+    cancel.reset();
+    let resumed = a.sync();
+    let again = a.sync();
+    // Assert
+    assert_eq!(stopped.map(|_| ()), Err(bucketkeep::Error::Cancelled));
+    assert!(resumed.is_ok() && again.is_ok());
+    let journal = client(&s, "probe", &bucket)
+        .list_all(".bucketkeep/journal/a/", None)
+        .unwrap();
+    assert_eq!(journal.len(), 1);
 }

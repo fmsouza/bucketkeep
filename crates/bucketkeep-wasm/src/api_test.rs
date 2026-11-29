@@ -479,6 +479,55 @@ fn round_trips_http_messages_when_host_bridge_encodes_them() {
     );
 }
 
+/// A host whose transport reports that the app abandoned the request.
+struct CancellingHost {
+    clock: Arc<FixedClock>,
+}
+
+struct Abandons;
+
+impl Transport for Abandons {
+    fn send(
+        &mut self,
+        _req: &bucketkeep::http::HttpRequest,
+    ) -> bucketkeep::Result<bucketkeep::http::HttpResponse> {
+        Err(bucketkeep::Error::transport(
+            bucketkeep::TransportKind::Cancelled,
+            "the app abandoned the request",
+        ))
+    }
+}
+
+impl Host for CancellingHost {
+    fn transport(&self) -> Box<dyn Transport> {
+        Box::new(Abandons)
+    }
+
+    fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+}
+
+#[test]
+fn reports_cancelled_when_the_host_abandons_a_request() {
+    // Arrange
+    let clock = Arc::new(FixedClock::new(T0));
+    let mut api = Api::new(Box::new(CancellingHost { clock }));
+    // Act
+    let v = call(
+        &mut api,
+        "replica.open",
+        &format!(r#"{{"config":{}}}"#, config("a")),
+    );
+    // Assert
+    assert_eq!(err_kind(&v), "cancelled");
+    let error = v.get("error").unwrap();
+    assert_eq!(
+        error.get("transport_kind").and_then(Value::as_str),
+        Some("cancelled")
+    );
+}
+
 fn remote_prepare(insecure: &str) -> String {
     format!(
         r#"{{"config":{{"client_id":"c","endpoint":"http://s3.example.com","bucket":"bkt","access_key_id":"ak","secret_access_key":"sk"{insecure}}},"now_ms":{T0},"request":{{"method":"GET","key":"k","query":[],"headers":[],"body_b64":""}}}}"#

@@ -16,7 +16,7 @@ inside WebAssembly where the host provides both.
 |---|---|---|
 | Primitives | `crypto`, `encoding`, `json`, `xml`, `time`, `rand` | Thin wrappers over RustCrypto, `serde_json` and `quick-xml`; `encoding`, `time` and `rand` are in-tree. |
 | HTTP | `http` | Request/response model, URL, header map, `Transport` trait, native HTTP/1.1 and HTTPS client over `ureq` (feature `std-transport`, default-on; `--no-default-features` leaves only the sans-IO core and `Transport`). |
-| S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction (`TransportKind` says which transport failures retry); raw escape hatch. |
+| S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction (`TransportKind` says which transport failures retry); progress and cancellation on every call; raw escape hatch. |
 | Sync | `sync` | Revisions and per-client journals, HLC ordering, fold into heads, conflict policies, replica, snapshots and compaction, GC, leases, shared client metadata, operation log, envelope encryption, three-way reconcile. |
 | Local trees | `fs` | Native only: scan, apply, `sync_tree`. |
 | WASM | `bucketkeep-wasm` | JSON ops (`api.rs`) behind a four-function ABI (`abi.rs`). |
@@ -103,6 +103,33 @@ stays a fork in the fold, so `settled_heads` (in memory) records which heads wer
 resolver is not asked again while they stay the same, and `Replica::conflicts` lists only what
 was deferred. Routing (`Resolvers`) is plain glob matching over the path; `**` is a whole folder
 level, `*` and `?` stay inside one.
+
+## Progress and cancellation
+
+`progress.rs` holds `Progress` (a trait, with closures as implementations), `CancelToken` (a shared
+atomic flag) and `CallOptions`, the pair both `S3Client` and `ReplicaOptions::call` carry. Both
+are checked at the same few places, so one token stops everything:
+
+- `S3Client::execute` checks the token before every attempt, reports `0 -> bytes` for the request
+  (`Upload` for `PutObject`/`UploadPart`, `Download` for `GetObject`, `Request` otherwise), passes
+  the token to `Transport::send_cancellable` and waits between retries with
+  `Sleeper::sleep_cancellable`. Both are default methods, so a custom `Transport` or `Sleeper`
+  compiles unchanged; `StdTransport` overrides the first to read and write in 16 KiB slices that
+  look at the token. A transport's `TransportKind::Cancelled` is normalised to `Error::Cancelled`.
+- `Replica` reports through `opts.call.progress`. Public operations without a byte stream run in
+  `Replica::operation` (check the token, report a start, report the bytes moved at the end); the
+  content paths report per chunk themselves (`attach_stream`, `content_to`), the journal paths per
+  entry (`fetch_journal`, `write_outbox`), and compaction and GC per object they write or
+  delete. Nested calls (`sync` -> `push` -> `pull`) use unwrapped inner functions so an operation
+  reports once.
+- Content is streamed: `chunker::for_each_chunk` buffers at most `chunk_params.max` bytes and
+  yields the same boundaries as the whole-slice splitter, so a `put_reader` stream and a `put`
+  of the same bytes make the same chunks and dedupe. `content_to` verifies each chunk before
+  writing it, then the whole file's length and hash.
+
+Cancelling never needs undoing. `put` stages a revision only after its content is uploaded, a
+frozen outbox is rewritten identically by the next push (or recognised as already written), and a
+pull records its cursor and keeps what it folded.
 
 ## Change reporting
 

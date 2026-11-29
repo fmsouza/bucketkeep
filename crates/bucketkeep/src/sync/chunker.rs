@@ -1,6 +1,7 @@
 //! Content-defined chunking (FastCDC with normalized chunking): boundaries depend on content,
 //! so an insertion only changes the chunks around it and the rest dedupe.
 
+use std::io::Read;
 use std::ops::Range;
 
 use crate::rand::SplitMix64;
@@ -103,6 +104,58 @@ pub fn chunks(data: &[u8], p: ChunkParams) -> Result<Vec<Range<usize>>> {
         start += len;
     }
     Ok(out)
+}
+
+/// Split the next `len` bytes of `reader` into the same chunks [`chunks`] gives for them, and
+/// hand each to `f` as soon as its boundary is known. Only one chunk (at most `p.max` bytes) is
+/// held at a time, so memory stays bounded however long the stream is, and the reader is never
+/// asked for more than `p.max` bytes ahead of the last chunk handed over.
+///
+/// Fails with [`Error::InvalidInput`] if the reader ends before `len` bytes; any bytes it has
+/// beyond `len` are left unread. An error from `f` ends the walk.
+pub fn for_each_chunk(
+    reader: &mut dyn Read,
+    len: u64,
+    p: ChunkParams,
+    mut f: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    p.validate()?;
+    let bits = p.avg.ilog2();
+    let (strict, loose) = (top_bits(bits + 1), top_bits(bits.saturating_sub(1)));
+    let mut buf: Vec<u8> = Vec::new();
+    let mut unread = len;
+    loop {
+        // Fill to `max` (or to the end of the stream): the cut point then depends only on bytes
+        // a whole-slice split would also see.
+        while buf.len() < p.max && unread > 0 {
+            let want = usize::try_from(unread)
+                .unwrap_or(usize::MAX)
+                .min(p.max - buf.len());
+            let at = buf.len();
+            buf.resize(at + want, 0);
+            let n = loop {
+                match reader.read(&mut buf[at..]) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(Error::Io(format!("reading content: {e}"))),
+                }
+            };
+            buf.truncate(at + n);
+            if n == 0 {
+                return Err(Error::invalid(
+                    "reader",
+                    format!("ended {unread} bytes before the length it was given"),
+                ));
+            }
+            unread -= n as u64;
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let n = cut(&buf, p, strict, loose);
+        f(&buf[..n])?;
+        buf.drain(..n);
+    }
 }
 
 #[cfg(test)]
@@ -236,5 +289,66 @@ mod tests {
             (p.min, p.avg, p.max),
             (256 * 1024, 1024 * 1024, 4 * 1024 * 1024)
         );
+    }
+
+    #[test]
+    fn matches_whole_slice_split_when_streamed() {
+        // Arrange
+        let d = data(300_000, 9);
+        let want: Vec<&[u8]> = chunks(&d, small())
+            .unwrap()
+            .into_iter()
+            .map(|r| &d[r])
+            .collect();
+        let mut got: Vec<Vec<u8>> = Vec::new();
+        // Act
+        for_each_chunk(&mut &d[..], d.len() as u64, small(), |c| {
+            got.push(c.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        // Assert
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn fails_when_reader_ends_before_len() {
+        // Arrange
+        let d = data(5_000, 3);
+        // Act
+        let out = for_each_chunk(&mut &d[..], 6_000, small(), |_| Ok(()));
+        // Assert
+        assert!(matches!(out, Err(Error::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn leaves_extra_bytes_unread_when_reader_is_longer_than_len() {
+        // Arrange
+        let d = data(5_000, 4);
+        let mut reader = &d[..];
+        let mut total = 0;
+        // Act
+        for_each_chunk(&mut reader, 3_000, small(), |c| {
+            total += c.len();
+            Ok(())
+        })
+        .unwrap();
+        // Assert
+        assert_eq!(total, 3_000);
+        assert_eq!(reader.len(), 2_000);
+    }
+
+    #[test]
+    fn yields_nothing_when_len_is_zero() {
+        // Arrange
+        let mut calls = 0;
+        // Act
+        for_each_chunk(&mut std::io::empty(), 0, small(), |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        // Assert
+        assert_eq!(calls, 0);
     }
 }

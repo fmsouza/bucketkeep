@@ -331,6 +331,7 @@ fn error_value(e: &Error) -> Value {
         Error::Conflict(_) => "conflict",
         Error::Io(_) => "io",
         Error::CursorExpired => "cursor_expired",
+        Error::Cancelled => "cancelled",
         _ => "other",
     };
     let mut fields = vec![

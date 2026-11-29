@@ -20,6 +20,7 @@ mod testkit;
 pub use conflict::{Policy, Resolution, conflict_copy_name};
 pub use fold::{Conflict, State};
 pub mod batch;
+mod call;
 pub mod changes;
 pub mod clients;
 pub mod import;

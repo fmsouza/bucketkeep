@@ -5,14 +5,21 @@
 //! [`StdTransportOptions::allow_insecure_http`] is set, because SigV4 signs but does not encrypt:
 //! the payload and the request metadata would cross the network in the clear. Redirects are not
 //! followed (a signature is bound to its host) and response bodies are never decompressed.
+//!
+//! [`Transport::send_cancellable`] stops while bytes move: the request body goes out and the
+//! response comes in through readers that look at the token every 16 KiB, and a raised
+//! token ends the exchange with [`Error::Cancelled`] (the connection is dropped, not reused).
+//! A read or write that is already blocked on a stalled socket cannot be interrupted; it ends
+//! at the latest after [`StdTransportOptions::io_timeout`].
 
+use std::io::Read;
 use std::time::Duration;
 
-use ureq::Agent;
 use ureq::http;
+use ureq::{Agent, SendBody};
 
 use super::{Headers, HttpRequest, HttpResponse, Method, Scheme, Transport};
-use crate::{Error, Result, TransportKind};
+use crate::{CancelToken, Error, Result, TransportKind};
 
 /// Limits and policy for [`StdTransport`].
 #[derive(Debug, Clone)]
@@ -39,6 +46,27 @@ impl Default for StdTransportOptions {
 }
 
 const MAX_HEAD: usize = 64 * 1024;
+
+/// Bytes moved between looks at the cancel token.
+const SLICE: usize = 16 * 1024;
+
+/// A request body that checks the cancel token before every slice it hands out.
+struct CancelRead<'a> {
+    data: &'a [u8],
+    cancel: &'a CancelToken,
+}
+
+impl Read for CancelRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        let n = self.data.len().min(buf.len()).min(SLICE);
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data = &self.data[n..];
+        Ok(n)
+    }
+}
 
 /// Blocking HTTP/1.1 and HTTPS over `ureq`, pooling connections for reuse.
 #[derive(Debug)]
@@ -114,8 +142,8 @@ fn is_lookup_failure(e: &std::io::Error, windows: bool) -> bool {
         .starts_with("failed to lookup address information")
 }
 
-impl Transport for StdTransport {
-    fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse> {
+impl StdTransport {
+    fn exchange(&mut self, req: &HttpRequest, cancel: &CancelToken) -> Result<HttpResponse> {
         if req.url.scheme == Scheme::Http
             && !req.url.is_loopback()
             && !self.options.allow_insecure_http
@@ -136,11 +164,28 @@ impl Transport for StdTransport {
         {
             builder = builder.header("content-length", req.body.len());
         }
-        let request = builder
-            .body(req.body.as_slice())
-            .map_err(|e| Error::invalid("http request", e.to_string()))?;
         let https = req.url.scheme == Scheme::Https;
-        let mut response = self.agent.run(request).map_err(|e| transport(e, https))?;
+        let failed = |e: ureq::Error| {
+            if cancel.is_cancelled() {
+                Error::Cancelled
+            } else {
+                transport(e, https)
+            }
+        };
+        let invalid = |e: http::Error| Error::invalid("http request", e.to_string());
+        let mut response = if req.body.is_empty() {
+            let request = builder.body(req.body.as_slice()).map_err(invalid)?;
+            self.agent.run(request).map_err(failed)?
+        } else {
+            let mut upload = CancelRead {
+                data: req.body.as_slice(),
+                cancel,
+            };
+            let request = builder
+                .body(SendBody::from_reader(&mut upload))
+                .map_err(invalid)?;
+            self.agent.run(request).map_err(failed)?
+        };
         let mut headers = Headers::default();
         for (name, value) in response.headers() {
             headers.append(
@@ -148,17 +193,20 @@ impl Transport for StdTransport {
                 String::from_utf8_lossy(value.as_bytes()).into_owned(),
             );
         }
-        let body = if req.method == Method::Head {
-            Vec::new()
-        } else {
+        let mut body = Vec::new();
+        if req.method != Method::Head {
             let limit = u64::try_from(self.options.max_body).unwrap_or(u64::MAX);
-            response
-                .body_mut()
-                .with_config()
-                .limit(limit)
-                .read_to_vec()
-                .map_err(|e| transport(e, https))?
-        };
+            let mut reader = response.body_mut().with_config().limit(limit).reader();
+            let mut buf = vec![0; SLICE];
+            loop {
+                cancel.check()?;
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => body.extend_from_slice(&buf[..n]),
+                    Err(e) => return Err(failed(ureq::Error::from(e))),
+                }
+            }
+        }
         Ok(HttpResponse {
             status: response.status().as_u16(),
             headers,
@@ -167,10 +215,26 @@ impl Transport for StdTransport {
     }
 }
 
+impl Transport for StdTransport {
+    fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse> {
+        self.exchange(req, &CancelToken::new())
+    }
+
+    fn send_cancellable(
+        &mut self,
+        req: &HttpRequest,
+        cancel: &CancelToken,
+    ) -> Result<HttpResponse> {
+        cancel.check()?;
+        self.exchange(req, cancel)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::http::{HttpRequest, Method, Transport, Url};
+    use crate::s3::{Sleeper, ThreadSleeper};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -287,6 +351,64 @@ mod tests {
                 .contains("content-length: 7\r\n")
         );
         assert!(seen[0].ends_with("\r\n\r\npayload"));
+    }
+
+    #[test]
+    fn stops_reading_when_token_is_raised_while_the_response_arrives() {
+        // Arrange: a server that dribbles a 100 KiB body over about half a second.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 102400\r\n\r\n")
+                .unwrap();
+            for _ in 0..100 {
+                if stream.write_all(&[7; 1024]).is_err() {
+                    break;
+                }
+                ThreadSleeper.sleep_ms(5);
+            }
+        });
+        let cancel = CancelToken::new();
+        let raiser = {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                ThreadSleeper.sleep_ms(50);
+                cancel.cancel();
+            })
+        };
+        let mut t = StdTransport::new(StdTransportOptions::default());
+        let clock = crate::time::SystemClock;
+        let started = crate::time::Clock::now_ms(&clock);
+        // Act
+        let out = t.send_cancellable(&get(&addr, "/big"), &cancel);
+        let elapsed = crate::time::Clock::now_ms(&clock) - started;
+        // Assert
+        assert_eq!(out, Err(Error::Cancelled));
+        assert!(elapsed < 400, "took {elapsed} ms");
+        raiser.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sends_nothing_when_token_is_raised_before_the_request() {
+        // Arrange
+        let mut t = StdTransport::new(StdTransportOptions::default());
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        // Act
+        let out = t.send_cancellable(&get("127.0.0.1:1", "/"), &cancel);
+        // Assert
+        assert_eq!(out, Err(Error::Cancelled));
     }
 
     #[test]
@@ -526,5 +648,29 @@ mod tests {
         // Assert
         assert_eq!(second.body, b"ok");
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sends_body_with_length_when_put_reuses_a_connection_the_server_closed() {
+        // Arrange
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (closed, was_closed) = mpsc::channel();
+        let (addr, server) = serve_notifying(vec![ok.clone(), ok], Some(closed));
+        let mut t = StdTransport::new(StdTransportOptions::default());
+        t.send(&get(&addr, "/1")).unwrap();
+        was_closed.recv().unwrap();
+        let put = HttpRequest::new(
+            Method::Put,
+            Url::parse(&format!("http://{addr}/2")).unwrap(),
+        )
+        .with_body(vec![5; 100_000]);
+        // Act
+        let second = t.send_cancellable(&put, &CancelToken::new()).unwrap();
+        // Assert
+        assert_eq!(second.body, b"ok");
+        let seen = server.join().unwrap();
+        let head = seen[1].to_ascii_lowercase();
+        assert!(head.contains("content-length: 100000\r\n"), "{head:.200}");
+        assert!(!head.contains("transfer-encoding"), "{head:.200}");
     }
 }

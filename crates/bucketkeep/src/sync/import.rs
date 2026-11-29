@@ -439,6 +439,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// What the marker of import `id` says. Reads one object.
     pub fn import_status(&mut self, id: &str) -> Result<ImportStatus> {
+        self.operation("import_status", id, crate::Phase::Request, |r| {
+            r.import_status_inner(id)
+        })
+    }
+
+    fn import_status_inner(&mut self, id: &str) -> Result<ImportStatus> {
         let key = self.import_key(id)?;
         Ok(match self.read_marker(&key)? {
             None => ImportStatus::NotStarted,
@@ -486,6 +492,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         id: &str,
         entries: impl Iterator<Item = ImportEntry>,
     ) -> Result<ImportReport> {
+        self.operation("import", id, crate::Phase::PushCommit, |r| {
+            r.import_inner(id, entries)
+        })
+    }
+
+    fn import_inner(
+        &mut self,
+        id: &str,
+        entries: impl Iterator<Item = ImportEntry>,
+    ) -> Result<ImportReport> {
         let key = self.import_key(id)?;
         let report = |outcome| ImportReport {
             outcome,
@@ -506,7 +522,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let out = self.run_import(&key, &marker, entries);
         if out.is_err() {
             // Let the next caller take over now rather than after the lease lapses.
-            let _ = self.update_marker(&key, &marker.claim, |m| m.expires_ms = 0);
+            let _ =
+                self.uncancellable(|r| r.update_marker(&key, &marker.claim, |m| m.expires_ms = 0));
         }
         out
     }
@@ -519,7 +536,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     ) -> Result<ImportReport> {
         // See what an earlier, interrupted attempt already pushed, and push our own changes
         // first so the import's commits hold imported revisions only.
-        self.push()?;
+        self.push_inner()?;
         let cap_ms = marker.started_ms.saturating_add(MAX_FUTURE_MS);
         let mut run = Run {
             last_renewed_ms: self.now_ms(),

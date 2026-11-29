@@ -11,6 +11,7 @@ mod error;
 pub mod fs;
 pub mod http;
 pub mod json;
+pub mod progress;
 pub(crate) mod rand;
 pub mod s3;
 mod secret;
@@ -22,4 +23,5 @@ pub mod time;
 pub mod xml;
 
 pub use error::{Error, Result, ServiceError, TransportKind};
+pub use progress::{CallOptions, CancelToken, NoProgress, Phase, Progress, ProgressEvent};
 pub use secret::Secret;
