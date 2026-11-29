@@ -89,9 +89,10 @@ jobs:
       - run: rustup toolchain install
       - name: Stamp the version
         run: |
-          sed -i "s/^version = \"0\.0\.0\"/version = \"$VERSION\"/; s/bucketkeep = { version = \"0\.0\.0\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
+          sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/; s/^bucketkeep = \{ version = \"[^\"]*\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
           cargo update --workspace --offline
           grep -q "^version = \"$VERSION\"" Cargo.toml
+          mkdir -p stamp && cp Cargo.toml Cargo.lock stamp/
       - run: cargo test --workspace --all-features
       - name: Build the artifacts
         run: |
@@ -113,17 +114,22 @@ jobs:
           name: release
           path: |
             dist/
+            stamp/
             notes.md
           if-no-files-found: error
           retention-days: 3
 
-  # The only job that writes: the tag and the release (created together, so a failure leaves no
-  # orphan tag), with signed SLSA build provenance for every asset.
+  # The only job that writes: a release commit on main carrying the stamped version (so the tag's
+  # Cargo.toml says what was released), then the tag and the release together, with signed SLSA
+  # build provenance for every asset. Main only fast-forwards: if it moved since the plan, nothing
+  # is written and the next night tries again.
   publish:
     needs: [plan, build]
     if: needs.plan.outputs.version != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
     permissions:
       contents: write
       id-token: write
@@ -145,9 +151,26 @@ jobs:
             dist/bucketkeep-*.wasm
             dist/bucketkeep-*.crate
             dist/CHANGELOG.md
-      - name: Create the tag and the release
+      - name: Commit the version to main
+        id: commit
         run: |
-          gh release create "v$VERSION" --target "$SHA" --title "v$VERSION" --notes-file notes.md dist/*
+          blob() { base64 -w0 "$1" | jq -Rs '{encoding: "base64", content: .}' | gh api "repos/$GH_REPO/git/blobs" --input - --jq .sha; }
+          base_tree=$(gh api "repos/$GH_REPO/git/commits/$SHA" --jq .tree.sha)
+          toml=$(blob stamp/Cargo.toml)
+          lock=$(blob stamp/Cargo.lock)
+          tree=$(jq -n --arg b "$base_tree" --arg t "$toml" --arg l "$lock" \
+            '{base_tree: $b, tree: [{path: "Cargo.toml", mode: "100644", type: "blob", sha: $t}, {path: "Cargo.lock", mode: "100644", type: "blob", sha: $l}]}' \
+            | gh api "repos/$GH_REPO/git/trees" --input - --jq .sha)
+          commit=$(jq -n --arg m "chore(release): v$VERSION" --arg t "$tree" --arg p "$SHA" \
+            '{message: $m, tree: $t, parents: [$p]}' \
+            | gh api "repos/$GH_REPO/git/commits" --input - --jq .sha)
+          gh api -X PATCH "repos/$GH_REPO/git/refs/heads/main" -f sha="$commit" -F force=false > /dev/null
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Create the tag and the release
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+        run: |
+          gh release create "v$VERSION" --target "$COMMIT" --title "v$VERSION" --notes-file notes.md dist/*
 
   # Publishes to crates.io when the CARGO_REGISTRY_TOKEN secret exists; skipped otherwise.
   crates-io:
@@ -163,7 +186,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.HAS_TOKEN == 'true'
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          ref: ${{ needs.publish.outputs.commit }}
           persist-credentials: false
       - name: Publish
         if: env.HAS_TOKEN == 'true'
@@ -171,6 +194,5 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           rustup toolchain install
-          sed -i "s/^version = \"0\.0\.0\"/version = \"$VERSION\"/; s/bucketkeep = { version = \"0\.0\.0\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
-          cargo update --workspace --offline
-          cargo publish -p bucketkeep --allow-dirty
+          grep -q "^version = \"$VERSION\"" Cargo.toml
+          cargo publish -p bucketkeep --locked

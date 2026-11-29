@@ -40,4 +40,5 @@ Commits and PR titles are [Conventional Commits](https://www.conventionalcommits
 (`feat(sync): …`, `fix(s3): …`), checked by `committed`. PRs are squash-merged, so the title
 becomes the commit. Every night, if `main` has a `feat`, `fix`, `perf`, `revert` or breaking
 commit since the last tag and CI passed on it, the `nightly` workflow picks the next SemVer
-version with git-cliff, writes the changelog, tags, and publishes the release.
+version with git-cliff, writes the changelog, fast-forwards main with a `chore(release)` commit
+that stamps the version into `Cargo.toml`, tags that commit, and publishes the release.
