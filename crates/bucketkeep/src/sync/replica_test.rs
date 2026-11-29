@@ -1190,3 +1190,6 @@ fn probes_conditional_writes_again_when_state_moves_to_another_bucket() {
 
 #[path = "replica_changes_test.rs"]
 mod changes;
+
+#[path = "replica_resolver_test.rs"]
+mod resolving;
