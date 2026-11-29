@@ -9,6 +9,7 @@ pub mod encoding;
 mod error;
 pub mod http;
 pub mod json;
+pub mod s3;
 mod secret;
 pub mod sigv4;
 #[cfg(any(test, feature = "testing"))]

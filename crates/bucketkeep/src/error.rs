@@ -44,6 +44,8 @@ pub enum Error {
     NotFound(String),
     /// A conditional request's precondition failed (HTTP 412) or a conditional write lost a race.
     Precondition,
+    /// A conditional GET found the object unchanged (HTTP 304).
+    NotModified,
     /// Moving bytes failed: connection refused or reset, timeout, truncated response.
     Transport(String),
     /// Data read back does not match its hash or authentication tag.
@@ -111,6 +113,7 @@ impl fmt::Display for Error {
             }
             Self::NotFound(what) => write!(f, "not found: {what}"),
             Self::Precondition => f.write_str("precondition failed"),
+            Self::NotModified => f.write_str("not modified"),
             Self::Transport(why) => write!(f, "transport failed: {why}"),
             Self::Integrity(why) => write!(f, "integrity check failed: {why}"),
             Self::Crypto(why) => write!(f, "crypto failed: {why}"),
