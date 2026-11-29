@@ -9,9 +9,11 @@ pub mod encoding;
 mod error;
 pub mod http;
 pub mod json;
+pub(crate) mod rand;
 pub mod s3;
 mod secret;
 pub mod sigv4;
+pub mod sync;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod time;

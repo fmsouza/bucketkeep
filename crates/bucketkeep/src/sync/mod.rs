@@ -1,0 +1,13 @@
+//! The sync engine: revisions, journals, conflicts and replicas on top of the S3 client.
+
+pub mod chunker;
+mod hlc;
+mod ids;
+mod path;
+mod record;
+
+pub use chunker::ChunkParams;
+pub use hlc::{Hlc, MAX_FUTURE_MS, MAX_LOGICAL};
+pub use ids::{ClientId, RevId};
+pub use path::{LogicalPath, MAX_PATH_BYTES, RESERVED_ROOT};
+pub use record::{Commit, Kind, MAX_REVISIONS_PER_COMMIT, RECORD_FORMAT, Revision};

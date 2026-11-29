@@ -18,6 +18,7 @@ mod test_support;
 
 pub use bucket::{BucketInfo, VersioningStatus};
 pub use client::{Observer, OpEvent, RawRequest, S3Client, check_response};
+pub(crate) use config::valid_client_id;
 pub use config::{Addressing, Config, Credentials};
 pub use list::{ListObjectsV2, ListPage, ObjectSummary, ObjectVersion, VersionsPage};
 pub use multipart::{CompletedPart, PartInfo, UploadInfo, UploadOptions};
