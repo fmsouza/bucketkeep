@@ -125,10 +125,19 @@ mod tests {
     use crate::http::{HttpRequest, Method, Transport, Url};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc;
     use std::thread;
 
     /// Serve `responses` (one per connection, raw bytes) and return the address and the requests seen.
     fn serve(responses: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>) {
+        serve_notifying(responses, None)
+    }
+
+    /// Like [`serve`], and sends on `closed` once each connection has been closed by the server.
+    fn serve_notifying(
+        responses: Vec<Vec<u8>>,
+        closed: Option<mpsc::Sender<()>>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let handle = thread::spawn(move || {
@@ -154,6 +163,11 @@ mod tests {
                 head.push_str(&String::from_utf8_lossy(&body));
                 seen.push(head);
                 stream.write_all(&resp).unwrap();
+                drop(reader);
+                drop(stream);
+                if let Some(closed) = &closed {
+                    closed.send(()).unwrap();
+                }
             }
             seen
         });
@@ -344,9 +358,13 @@ mod tests {
     fn reconnects_when_pooled_connection_was_closed_by_server() {
         // Arrange
         let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
-        let (addr, server) = serve(vec![ok.clone(), ok]);
+        let (closed, was_closed) = mpsc::channel();
+        let (addr, server) = serve_notifying(vec![ok.clone(), ok], Some(closed));
         let mut t = StdTransport::new(StdTransportOptions::default());
         t.send(&get(&addr, "/1")).unwrap();
+        // The pool only notices a dead connection once the server has really closed it; without
+        // waiting, a slow server thread lets the second request race the close and get a reset.
+        was_closed.recv().unwrap();
         // Act
         let second = t.send(&get(&addr, "/2")).unwrap();
         // Assert
