@@ -2,7 +2,7 @@
 
 bucketkeep is **sans-IO**: the core builds signed HTTP requests and parses responses; a
 `Transport` moves the bytes and a `Clock` tells the time. The same engine runs natively (with
-`StdTransport` or the app's own HTTPS client), against the in-memory `MemoryS3` in tests, and
+`StdTransport` over `ureq` and `rustls`, or the app's own HTTP client), against the in-memory `MemoryS3` in tests, and
 inside WebAssembly where the host provides both.
 
 ```
@@ -14,19 +14,23 @@ inside WebAssembly where the host provides both.
 
 | Layer | Modules | Notes |
 |---|---|---|
-| Primitives | `crypto`, `encoding`, `json`, `xml`, `time`, `rand` | In-tree, tested against published vectors, no dependencies. |
-| HTTP | `http` | Request/response model, URL, header map, `Transport` trait, std HTTP/1.1 client. |
-| S3 | `sigv4`, `s3` | SigV4 signing and presigning; typed operations; retry with skew correction; raw escape hatch. |
+| Primitives | `crypto`, `encoding`, `json`, `xml`, `time`, `rand` | Thin wrappers over RustCrypto, `serde_json` and `quick-xml`; `encoding`, `time` and `rand` are in-tree. |
+| HTTP | `http` | Request/response model, URL, header map, `Transport` trait, native HTTP/1.1 and HTTPS client over `ureq`. |
+| S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction; raw escape hatch. |
 | Sync | `sync` | Revisions and per-client journals, HLC ordering, fold into heads, conflict policies, replica, snapshots and compaction, GC, leases, operation log, envelope encryption, three-way reconcile. |
 | Local trees | `fs` | Native only: scan, apply, `sync_tree`. |
 | WASM | `bucketkeep-wasm` | JSON ops (`api.rs`) behind a four-function ABI (`abi.rs`). |
 
-## Why no dependencies
+## Dependencies
 
-A storage engine that holds credentials and user data is a supply-chain target. Every primitive
-bucketkeep needs is small and specified by a standard with test vectors, so it is implemented
-here and audited once, rather than pulled in transitively. TLS is the exception: it is not
-implemented at all, and HTTPS comes from the host's `Transport`.
+A storage engine that holds credentials and user data is a supply-chain target, and it is also
+the last place for home-grown cryptography, signing or TLS. Standard primitives therefore come
+from maintained, widely reviewed crates: RustCrypto for hashes, MACs, key derivation and AEAD,
+`aws-sigv4` for request signing, `serde_json` and `quick-xml` for the wire formats, and `ureq`
+with `rustls` for native HTTPS. Each is declared once in the workspace table and must be on the
+reviewed list in `lanekeep/rules/approved-dependencies.rule.ts`; `cargo deny` checks the whole
+graph for advisories, licenses and sources. The WebAssembly build leaves out the HTTP client:
+there the host moves the bytes.
 
 ## Data model
 

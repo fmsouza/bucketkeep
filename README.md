@@ -6,9 +6,10 @@ restore, conflict detection and resolution, deletes and moves, chunked deduplica
 snapshots, garbage collection, encryption and an optional audit log of every operation, all
 kept inside the bucket.
 
-- **Zero dependencies.** `std`, `core` and `alloc` only; SHA-256, HMAC, HKDF, PBKDF2, MD5,
-  ChaCha20-Poly1305, SigV4, XML, JSON and HTTP/1.1 are implemented in-tree and tested against
-  published vectors.
+- **Maintained building blocks.** Cryptography from RustCrypto (`sha2`, `hmac`, `hkdf`,
+  `pbkdf2`, `md-5`, `chacha20poly1305`), signing from `aws-sigv4`, JSON from `serde_json`, XML
+  from `quick-xml` and HTTPS from `ureq` with `rustls`. Every external crate is on a reviewed
+  list that lanekeep and `cargo deny` enforce.
 - **A Rust library and a WebAssembly module.** The `.wasm` speaks JSON over linear memory, so
   Go, Python, Kotlin, Swift, JavaScript or anything else with a WASM runtime can use it.
 - **The whole S3 API.** Typed calls for objects, buckets, listings, versions, multipart uploads,
@@ -63,36 +64,23 @@ Two replicas with different client ids, on any machines, converge after each `sy
 
 ### HTTPS
 
-A std-only crate cannot do TLS safely, so `StdTransport` speaks plain HTTP. Whatever the
-transport, the client refuses plain `http://` to non-loopback hosts unless
-`Config::with_insecure_http()` (WASM: `"insecure_http": true`) allows it. For HTTPS, hand bucketkeep the HTTP
-client your app already trusts by implementing `Transport`. Send every header as given, since
-they are signed:
+`StdTransport` speaks HTTP/1.1 and HTTPS through `ureq`, with TLS from `rustls` and the Mozilla
+root certificates. Whatever the transport, the client refuses plain `http://` to non-loopback
+hosts unless `Config::with_insecure_http()` (WASM: `"insecure_http": true`) allows it.
+
+To send requests through a client your app already has (a proxy-aware stack, custom roots,
+mTLS), implement `Transport` instead. Send every header as given, since they are signed:
 
 ```rust
-use bucketkeep::http::{Headers, HttpRequest, HttpResponse, Transport};
+use bucketkeep::http::{HttpRequest, HttpResponse, Transport};
 
-struct Https(reqwest::blocking::Client);
+struct MyClient(/* ... */);
 
-impl Transport for Https {
+impl Transport for MyClient {
     fn send(&mut self, req: &HttpRequest) -> bucketkeep::Result<HttpResponse> {
-        let err = |e: reqwest::Error| bucketkeep::Error::Transport(e.to_string());
-        let method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
-            .map_err(|e| bucketkeep::Error::Transport(e.to_string()))?;
-        let mut call = self.0.request(method, req.url.to_string()).body(req.body.clone());
-        for (name, value) in req.headers.iter() {
-            call = call.header(name, value);
-        }
-        let resp = call.send().map_err(err)?;
-        let status = resp.status().as_u16();
-        let mut headers = Headers::new();
-        for (name, value) in resp.headers() {
-            if let Ok(v) = value.to_str() {
-                headers.append(name.as_str(), v);
-            }
-        }
-        let body = resp.bytes().map_err(err)?.to_vec();
-        Ok(HttpResponse { status, headers, body })
+        // Send req.method, req.url.to_string(), every req.headers.iter() pair and req.body,
+        // then return HttpResponse { status, headers, body }.
+        Err(bucketkeep::Error::Unsupported(format!("not wired yet: {}", req.url)))
     }
 }
 ```

@@ -1,4 +1,4 @@
-//! UTC time without dependencies: civil dates, the formats S3 speaks, and an injectable clock.
+//! UTC time: civil dates, the formats S3 speaks, and an injectable clock.
 //!
 //! The core never reads the system clock directly; it asks a [`Clock`]. That keeps tests
 //! deterministic and lets the WASM build (which has no clock of its own) take time from its host.

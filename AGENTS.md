@@ -1,6 +1,6 @@
 # bucketkeep — agent guide
 
-A zero-dependency Rust library (and WASM module) that turns any S3-compatible bucket into
+A Rust library (and WASM module) that turns any S3-compatible bucket into
 revisioned, conflict-aware backup and sync storage.
 Spec: `docs/superpowers/specs/2026-11-29-bucketkeep-design.md`. Architecture: `docs/architecture.md`.
 
@@ -23,8 +23,9 @@ Spec: `docs/superpowers/specs/2026-11-29-bucketkeep-design.md`. Architecture: `d
 1. **TDD, red → green.** Write the failing test, run it, watch it fail, then implement.
 2. **Test shape.** `outcome_when_condition` names; `// Arrange`, `// Act`, `// Assert` sections.
    Helpers that unwrap live in `*_test.rs` files included with `#[path]`.
-3. **Zero dependencies.** Only workspace-internal `path`/`workspace = true` entries in any
-   dependencies table.
+3. **Reviewed dependencies.** External crates are declared once in the root
+   `[workspace.dependencies]` and must be on the list in `lanekeep/rules/approved-dependencies.rule.ts`;
+   members use `workspace = true`.
 4. **`unsafe` only in `crates/bucketkeep-wasm/src/abi.rs`**, each block under a one-line
    `// SAFETY:` comment.
 5. **No panics.** No `unwrap`/`expect`/`panic!`/`todo!`/`dbg!`/`println!` outside tests.

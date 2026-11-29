@@ -17,8 +17,10 @@
 2. **Test shape.** Names read `outcome_when_condition` (`rejects_key_when_bucket_is_not_encrypted`),
    bodies are sectioned `// Arrange`, `// Act`, `// Assert`. Test-only helpers live in files named
    `*_test.rs`.
-3. **No dependencies.** If you need a primitive, implement it in-tree with published test
-   vectors.
+3. **Reviewed dependencies only.** Declare external crates once, in the root
+   `[workspace.dependencies]`, and add them to the reviewed list in
+   `lanekeep/rules/approved-dependencies.rule.ts`. Prefer a maintained, widely used crate over
+   an in-tree reimplementation of a standard primitive.
 4. **No panics.** No `unwrap`, `expect`, `panic!` or `println!` outside tests; return
    `bucketkeep::Error`.
 5. **Secrets are `Secret`.** Any field that holds a key, token or password.
