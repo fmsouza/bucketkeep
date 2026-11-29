@@ -28,7 +28,7 @@
     },
     { "rule": "./lanekeep/rules/test-naming.rule.ts", "options": {} },
     "./lanekeep/rules/test-aaa.rule.ts",
-    "./lanekeep/rules/no-dependencies.rule.ts",
+    "./lanekeep/rules/approved-dependencies.rule.ts",
     { "rule": "./lanekeep/rules/unsafe-confined.rule.ts", "options": { "allow": ["crates/bucketkeep-wasm/src/abi.rs"] } },
     "./lanekeep/rules/secret-fields.rule.ts",
     "./lanekeep/rules/actions-pinned.rule.ts"

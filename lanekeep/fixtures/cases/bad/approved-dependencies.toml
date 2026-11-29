@@ -2,4 +2,4 @@
 name = "x"
 
 [dependencies]
-serde = "1"
+sha2 = "0.11"

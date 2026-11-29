@@ -3,6 +3,7 @@ name = "x"
 
 [dependencies]
 bucketkeep = { path = "../bucketkeep" }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 bucketkeep = { workspace = true }

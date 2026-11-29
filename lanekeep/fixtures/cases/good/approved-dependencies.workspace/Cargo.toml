@@ -1,0 +1,10 @@
+[workspace]
+members = []
+
+[workspace.dependencies]
+bucketkeep = { version = "0.0.0", path = "crates/bucketkeep" }
+sha2 = { version = "0.11", default-features = false }
+serde = { version = "1.0.228", features = ["derive"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { workspace = true }
