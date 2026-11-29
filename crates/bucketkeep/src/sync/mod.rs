@@ -11,3 +11,11 @@ pub use hlc::{Hlc, MAX_FUTURE_MS, MAX_LOGICAL};
 pub use ids::{ClientId, RevId};
 pub use path::{LogicalPath, MAX_PATH_BYTES, RESERVED_ROOT};
 pub use record::{Commit, Kind, MAX_REVISIONS_PER_COMMIT, RECORD_FORMAT, Revision};
+pub mod conflict;
+pub mod fold;
+#[cfg(test)]
+#[path = "testkit_test.rs"]
+mod testkit;
+
+pub use conflict::{Policy, Resolution, conflict_copy_name};
+pub use fold::{Conflict, State};
