@@ -186,7 +186,11 @@ anything that already exists. Opening fails with `Error::NamespaceMismatch { exp
 when the bucket holds a different namespace (also at the same prefix), and with `Error::State`
 when the copy is behind the state (a journal the cursors point at is missing and no snapshot
 covers it). State saved before ids existed still opens at its own prefix and learns the id,
-but cannot be re-homed. Encrypted namespaces cannot be moved by copying objects, because every
+but cannot be re-homed. If the credentials cannot write `format.json`, an old namespace still
+opens, without an id. A copy that is kept alongside the original shares its id; the engine
+cannot tell which one diverged, so move a namespace rather than forking it. When the endpoint
+or bucket differs from the one the state last ran against, conditional-write support is probed
+again. Encrypted namespaces cannot be moved by copying objects, because every
 sealed object is bound to its key.
 
 ## Syncing a folder

@@ -147,6 +147,8 @@ pub(super) struct Local {
     pub(super) mirrored: BTreeMap<LogicalPath, RevId>,
     /// The namespace this state belongs to (`None` for state saved before ids existed).
     namespace: Option<String>,
+    /// The endpoint and bucket the state last ran against (`None` for older state).
+    origin: Option<String>,
     /// The prefix the state was saved for, when it differs from the one now opened (not saved).
     rehomed_from: Option<String>,
 }
@@ -164,6 +166,7 @@ impl Default for Local {
             adopted: false,
             mirrored: BTreeMap::new(),
             namespace: None,
+            origin: None,
             rehomed_from: None,
         }
     }
@@ -220,6 +223,10 @@ impl Local {
             (
                 "namespace",
                 self.namespace.as_deref().map_or(Value::Null, Value::from),
+            ),
+            (
+                "origin",
+                self.origin.as_deref().map_or(Value::Null, Value::from),
             ),
             ("hlc", Value::from(self.hlc.encode())),
             ("next_seq", Value::from(self.next_seq)),
@@ -344,6 +351,7 @@ impl Local {
                 })
                 .collect::<Result<_>>()?,
             namespace,
+            origin: v.get("origin").and_then(Value::as_str).map(str::to_string),
             rehomed_from,
         };
         Ok((local, state))
@@ -444,6 +452,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         };
         let found = r.check_format()?;
         r.bind_namespace(found)?;
+        let origin = format!("{}\n{}", r.s3.config().endpoint(), r.s3.config().bucket());
+        if r.local.origin.as_deref().is_some_and(|o| o != origin) {
+            // Another store may not honour conditional writes: probe it again.
+            r.local.conditional = None;
+        }
+        r.local.origin = Some(origin);
         if r.local.conditional.is_none() {
             r.local.conditional = Some(r.probe_conditional()?);
         }
@@ -569,10 +583,17 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     /// Check `format.json` (creating it in a new namespace) and return the namespace id.
-    fn check_format(&mut self) -> Result<String> {
+    fn check_format(&mut self) -> Result<Option<String>> {
         let key = self.key("format.json");
         let (body, etag) = match self.s3.get_object(GetObject::new(key.as_str())) {
             Ok(out) => (out.body, Some(out.etag)),
+            Err(Error::NotFound(_)) if self.local.namespace.is_some() => {
+                // Never start a new namespace for state that belongs to an existing one.
+                return Err(Error::State(format!(
+                    "there is no namespace at `{}` for the local state to continue",
+                    self.opts.prefix
+                )));
+            }
             Err(Error::NotFound(_)) => {
                 let id = self.new_namespace_id();
                 let doc = format_doc(self.keys.as_ref(), &key, &id)?;
@@ -580,7 +601,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 put.if_none_match = Some("*".into());
                 put.content_type = Some("application/json".into());
                 match self.s3.put_object(put) {
-                    Ok(_) => return Ok(id),
+                    Ok(_) => return Ok(Some(id)),
                     // Someone else created it first: check theirs.
                     Err(Error::Precondition) => {
                         let out = self.s3.get_object(GetObject::new(key.as_str()))?;
@@ -602,32 +623,35 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             None => return Err(Error::Unsupported("format.json has no format".into())),
         }
         match namespace_id_of(&doc) {
-            Some(id) => Ok(id),
+            Some(id) => Ok(Some(id)),
             None => self.assign_namespace_id(&key, &doc, etag),
         }
     }
 
     /// A namespace created before ids existed gets one on first open: the `format.json` it
     /// has is rewritten with `If-Match` on the ETag just read, so of several replicas opening
-    /// it at once one write lands and the rest adopt the winner's id (read back below).
+    /// it at once one write lands and the rest adopt the winner's id (read back below). If the
+    /// store refuses the write (read-only credentials) the replica still opens, without an id.
     fn assign_namespace_id(
         &mut self,
         key: &str,
         doc: &Value,
         etag: Option<String>,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let mine = self.new_namespace_id();
         let mut pairs: Vec<(String, Value)> = doc.as_object().unwrap_or_default().to_vec();
         pairs.push(("namespace_id".into(), Value::from(mine.as_str())));
         let mut put = PutObject::new(key, Value::object(pairs).to_json().into_bytes());
-        put.if_match = etag;
+        put.if_match = etag.filter(|e| !e.is_empty());
         put.content_type = Some("application/json".into());
         match self.s3.put_object(put) {
             Ok(_) | Err(Error::Precondition) => {}
+            Err(Error::Service(_)) => return Ok(None),
             Err(e) => return Err(e),
         }
         let out = self.s3.get_object(GetObject::new(key))?;
-        Ok(namespace_id_of(&parse_format(&out.body)?).unwrap_or(mine))
+        // Whatever is there now is the id; never one that was not written.
+        Ok(namespace_id_of(&parse_format(&out.body)?))
     }
 
     /// An id unique to this creation: no randomness is available everywhere the library runs,
@@ -646,13 +670,20 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     /// Tie the local state to the namespace found in the bucket: adopt it when the state has
     /// none yet, refuse a different one, and check a re-homed namespace has not fallen behind.
-    fn bind_namespace(&mut self, found: String) -> Result<()> {
-        match self.local.namespace.clone() {
-            Some(expected) if expected != found => {
+    fn bind_namespace(&mut self, found: Option<String>) -> Result<()> {
+        match (self.local.namespace.clone(), found) {
+            (Some(expected), Some(found)) if expected != found => {
                 return Err(Error::NamespaceMismatch { expected, found });
             }
-            Some(_) => {}
-            None => self.local.namespace = Some(found),
+            (Some(_), Some(_)) | (None, None) => {}
+            (None, Some(found)) => self.local.namespace = Some(found),
+            (Some(_), None) if self.local.rehomed_from.is_some() => {
+                return Err(Error::State(
+                    "the namespace has no id yet, so the local state cannot be matched to it"
+                        .into(),
+                ));
+            }
+            (Some(_), None) => {}
         }
         if let Some(from) = self.local.rehomed_from.take() {
             self.check_not_behind(&from)?;

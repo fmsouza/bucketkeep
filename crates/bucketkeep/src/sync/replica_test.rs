@@ -991,3 +991,48 @@ fn refuses_old_state_when_prefix_changed_and_state_has_no_namespace_id() {
     // Assert
     assert!(matches!(res, Err(Error::State(_))), "{res:?}");
 }
+
+#[test]
+fn creates_nothing_when_state_points_at_a_prefix_without_a_namespace() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    open_with(&net, "a", at("a"), store.clone());
+    let empty = fresh();
+    // Act
+    let res = Replica::open(s3(&empty, "a", empty.clock.clone()), at("b"), store);
+    // Assert
+    assert!(matches!(res, Err(Error::State(_))), "{res:?}");
+    assert!(empty.server.keys("bkt").is_empty());
+}
+
+#[test]
+fn probes_conditional_writes_again_when_state_moves_to_another_bucket() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    open_with(&net, "a", at("a"), store.clone());
+    let moved = fresh();
+    moved.server.create_bucket("other");
+    for key in net.server.keys("bkt") {
+        let data = net.server.object("bkt", &key).unwrap();
+        moved.server.insert("other", &key, data);
+    }
+    let config = Config::new(
+        "a",
+        "http://127.0.0.1:9000",
+        "other",
+        Credentials::new("ak", "sk"),
+    )
+    .unwrap();
+    moved.server.clear_requests();
+    // Act
+    Replica::open(
+        S3Client::with_clock(config, moved.server.clone(), moved.clock.clone()),
+        at("a"),
+        store,
+    )
+    .unwrap();
+    // Assert
+    assert!(puts(&moved).iter().any(|p| p.contains("/probe/")));
+}
