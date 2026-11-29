@@ -39,3 +39,37 @@ to its own journal; folding every journal gives each path's heads; more than one
 conflict settled by the policy. Snapshots capture the fold plus every client's journal cursor so
 old journal entries can be deleted, and garbage collection removes chunks no snapshot, journal
 entry or local state references once they are older than a grace period.
+
+## Local state and batching
+
+A replica keeps its cursors, unpushed revisions and the folded state in a `StateStore`. A store
+holds one blob and, optionally, an append-only log after it (`StateStore::append` and
+`load_appended`, default-off, so custom stores keep working and are saved whole every time).
+`sync/persist.rs` decides per save:
+
+- **Whole save**: the blob, with a new generation number. Used for the first save, by a store
+  without a log, after compaction replaces the state, after a failed append, and when the log
+  would otherwise outgrow the blob (at least 1 MiB), so the amortised cost of a save is
+  proportional to what changed.
+- **Append**: one record with the small fields in full (clock, counters, cursors, outbox, flags)
+  and an ordered list of changes to the large collections: revisions folded in, staged,
+  frozen into a commit, skipped, mirrored. A save with nothing new writes nothing.
+
+Opening replays the log over the blob. Each record names the generation of the blob it follows,
+so records a crash left behind a newer whole save are ignored. `FileStateStore` keeps the log in
+`<state>.log`, every record framed with its length and a SHA-256 prefix and synced to disk; a
+torn or damaged tail is cut off on load, so a crash mid-append loses at most that record's
+change (its caller had not yet been told it succeeded). State written before the log existed
+loads unchanged. An older release cannot read a log, so do not downgrade a state folder that has
+one.
+
+`Replica::batch` and `put_many` stage any number of changes with one save and one staged-chunk
+marker. `Replica::stage` (internal) takes ready-made revisions with any client and clock, which
+is the hook a history import builds on.
+
+What still costs memory proportional to the paths: the folded `State` holds every revision ever
+seen, with indexes by head and by path (a revision id is stored in four places), and a replica
+opens by reading the whole blob (as JSON text, then a parsed tree, then the state; the first two
+are freed before the engine starts). Whole saves serialise the state one revision at a time but
+still build the full text. Listing, `stat` under a manual policy and conflict scans walk every
+path. Compaction with a retention policy is what shrinks it.

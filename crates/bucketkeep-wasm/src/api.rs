@@ -503,6 +503,7 @@ impl Api {
         let rev = |v: &Value| Value::object([("rev", Value::from(v.as_str().unwrap_or_default()))]);
         let r = match op {
             "replica.put"
+            | "replica.put_many"
             | "replica.put_dir"
             | "replica.put_symlink"
             | "replica.get"
@@ -532,6 +533,24 @@ impl Api {
                     put_options(args)?,
                 )?;
                 rev(&Value::from(id.to_string()))
+            }
+            "replica.put_many" => {
+                let items = arg(args, "entries")?
+                    .as_array()
+                    .ok_or_else(|| Error::invalid("argument", "`entries` must be an array"))?;
+                let mut entries = Vec::with_capacity(items.len());
+                for item in items {
+                    entries.push((
+                        str_arg(item, "path")?,
+                        bytes_arg(item, "data_b64")?,
+                        put_options(item)?,
+                    ));
+                }
+                let ids = r.put_many(&entries)?;
+                Value::object([(
+                    "revs",
+                    Value::Array(ids.iter().map(|i| Value::from(i.to_string())).collect()),
+                )])
             }
             "replica.put_dir" => rev(&Value::from(
                 r.put_dir(str_arg(args, "path")?, put_options(args)?)?

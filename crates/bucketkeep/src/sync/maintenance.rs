@@ -161,6 +161,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
         }
         self.state = retain(&self.state, &opts.retention);
+        // The state was replaced, not extended: the appended changes cannot describe it.
+        self.persist.force_full = true;
         self.local.hlc = self.local.hlc.tick(self.now_ms());
         let hlc = self.local.hlc;
         self.save()?;
@@ -344,6 +346,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             let key = self.mirror_key(path);
             self.s3.put_object(PutObject::new(key, data))?;
             self.local.mirrored.insert(path.clone(), r.rev.clone());
+            self.persist.note_mirror_set(path.clone(), r.rev.clone());
             self.save()?;
         }
         let gone: Vec<LogicalPath> = self
@@ -357,6 +360,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             let key = self.mirror_key(&path);
             self.s3.delete_object(&key, None)?;
             self.local.mirrored.remove(&path);
+            self.persist.note_mirror_del(path.clone());
             self.save()?;
         }
         Ok(())

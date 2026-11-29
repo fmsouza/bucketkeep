@@ -155,6 +155,22 @@ jobs:
       - run: typos
       - run: cargo deny check
 
+  # The scale benchmark: a replica holding a million paths reopens and pulls one commit without
+  # rewriting its state, within a time budget (asserted by the test). Informational: it is not
+  # one of the checks `ci` requires.
+  scale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p bucketkeep --lib --release --locked -- --ignored --nocapture million_path
+
   ci:
     if: always()
     needs: [lint, test, wasm, s3-compat, lanekeep, hygiene]
