@@ -91,15 +91,27 @@ fn io_kind(e: &std::io::Error, https: bool) -> TransportKind {
         // `rustls` reports handshake and certificate failures as `InvalidData` I/O errors; `ureq`
         // reports its own parse failures as `Protocol`, so this kind is TLS here.
         K::InvalidData if https => TransportKind::Tls,
-        // `getaddrinfo` failures have no stable `ErrorKind`; match the wording `std` gives them.
-        _ if e
-            .to_string()
-            .starts_with("failed to lookup address information") =>
-        {
-            TransportKind::Lookup
-        }
+        _ if is_lookup_failure(e, cfg!(windows)) => TransportKind::Lookup,
         _ => TransportKind::Other,
     }
+}
+
+/// Winsock codes for a name that does not resolve: `WSAHOST_NOT_FOUND`, `WSATRY_AGAIN`,
+/// `WSANO_RECOVERY` and `WSANO_DATA`.
+const WINSOCK_LOOKUP_CODES: [i32; 4] = [11001, 11002, 11003, 11004];
+
+/// Whether `e` came from resolving a host name. Resolver failures have no stable `ErrorKind`.
+/// On Windows `std` keeps the Winsock code as the raw OS error; elsewhere it wraps the
+/// `getaddrinfo` failure in a message, which is the last resort.
+fn is_lookup_failure(e: &std::io::Error, windows: bool) -> bool {
+    if windows
+        && e.raw_os_error()
+            .is_some_and(|c| WINSOCK_LOOKUP_CODES.contains(&c))
+    {
+        return true;
+    }
+    e.to_string()
+        .starts_with("failed to lookup address information")
 }
 
 impl Transport for StdTransport {
@@ -379,6 +391,30 @@ mod tests {
         let result = t.send(&get(&addr, "/"));
         // Assert
         assert_eq!(kind_of(result), Some(TransportKind::Refused));
+    }
+
+    #[test]
+    fn recognises_lookup_when_windows_reports_host_not_found() {
+        // Arrange
+        let e = std::io::Error::from_raw_os_error(11001);
+        // Act
+        let on_windows = is_lookup_failure(&e, true);
+        let elsewhere = is_lookup_failure(&e, false);
+        // Assert
+        assert!(on_windows);
+        assert!(!elsewhere);
+    }
+
+    #[test]
+    fn recognises_lookup_when_getaddrinfo_message_is_wrapped() {
+        // Arrange
+        let e = std::io::Error::other(
+            "failed to lookup address information: Name or service not known",
+        );
+        // Act
+        let found = is_lookup_failure(&e, false);
+        // Assert
+        assert!(found);
     }
 
     #[test]
