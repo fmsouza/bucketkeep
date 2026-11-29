@@ -246,19 +246,44 @@ pub(super) struct Feed {
 }
 
 impl Feed {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Set the id from the saved scalars (the scalars carry it into appended records, whose feed operations hold only entries).
+    pub(super) fn set_id(&mut self, id: &str) {
+        self.id = id.to_string();
+    }
+
     pub(super) fn ensure_id(&mut self, seed: impl FnOnce() -> String) {
         if self.id.is_empty() {
             self.id = seed();
         }
     }
 
-    /// Add `changes` as the newest entries, then drop the oldest beyond `limit`.
-    pub(super) fn append(&mut self, changes: Vec<Change>, limit: usize) {
+    /// Add `changes` as the newest entries, then drop the oldest beyond `limit`. Returns how
+    /// many were dropped, which a replayed record needs ([`Feed::replay`]) because the limit is
+    /// an option of the replica that wrote it.
+    pub(super) fn append(&mut self, changes: Vec<Change>, limit: usize) -> usize {
         self.entries.extend(changes);
-        if let Some(excess) = self.entries.len().checked_sub(limit).filter(|n| *n > 0) {
+        self.trim(limit)
+    }
+
+    fn trim(&mut self, limit: usize) -> usize {
+        let excess = self.entries.len().saturating_sub(limit);
+        if excess > 0 {
             self.entries.drain(..excess);
             self.base += excess as u64;
         }
+        excess
+    }
+
+    /// Apply a saved append: add `changes`, then drop the `trimmed` oldest entries.
+    pub(super) fn replay(&mut self, changes: Vec<Change>, trimmed: usize) {
+        self.entries.extend(changes);
+        let n = trimmed.min(self.entries.len());
+        self.entries.drain(..n);
+        self.base += n as u64;
     }
 
     fn end(&self) -> u64 {
@@ -315,7 +340,7 @@ impl Feed {
 }
 
 impl Change {
-    fn to_value(&self) -> Value {
+    pub(super) fn to_value(&self) -> Value {
         let from = match &self.kind {
             ChangeKind::Moved { from } => Value::from(from.as_str()),
             _ => Value::Null,
@@ -337,7 +362,7 @@ impl Change {
         ])
     }
 
-    fn from_value(v: &Value) -> Result<Self> {
+    pub(super) fn from_value(v: &Value) -> Result<Self> {
         let bad = || Error::State("bad change in the feed".into());
         let text = |k: &str| v.get(k).and_then(Value::as_str).ok_or_else(bad);
         let kind = match text("kind")? {

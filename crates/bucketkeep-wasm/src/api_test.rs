@@ -434,6 +434,56 @@ fn refuses_prepare_when_plain_http_targets_remote_host() {
 }
 
 #[test]
+fn stages_every_file_when_put_many_is_sent() {
+    // Arrange
+    let (mut api, _) = api();
+    let a = open(&mut api, "a", "");
+    let b = open(&mut api, "b", "");
+    let one = base64::encode(b"one");
+    let two = base64::encode(b"two");
+    let entries = format!(
+        r#"[{{"path":"m/1","data_b64":"{one}"}},{{"path":"m/2","data_b64":"{two}","mode":420}}]"#
+    );
+    // Act
+    let put = call(
+        &mut api,
+        "replica.put_many",
+        &format!(r#"{{"handle":{a},"entries":{entries}}}"#),
+    );
+    ok(&call(
+        &mut api,
+        "replica.sync",
+        &format!(r#"{{"handle":{a}}}"#),
+    ));
+    ok(&call(
+        &mut api,
+        "replica.sync",
+        &format!(r#"{{"handle":{b}}}"#),
+    ));
+    let got = call(
+        &mut api,
+        "replica.get",
+        &format!(r#"{{"handle":{b},"path":"m/2"}}"#),
+    );
+    let bad = call(
+        &mut api,
+        "replica.put_many",
+        &format!(r#"{{"handle":{a},"entries":[{{"path":"../x","data_b64":"{one}"}}]}}"#),
+    );
+    // Assert
+    let revs = ok(&put)
+        .get("revs")
+        .and_then(Value::as_array)
+        .map(<[_]>::len);
+    assert_eq!(revs, Some(2));
+    assert_eq!(
+        ok(&got).get("data_b64").and_then(Value::as_str),
+        Some(two.as_str())
+    );
+    assert_eq!(err_kind(&bad), "invalid_input");
+}
+
+#[test]
 fn lists_clients_when_options_name_them_and_forgets_own_record() {
     // Arrange
     let (mut api, _) = api();

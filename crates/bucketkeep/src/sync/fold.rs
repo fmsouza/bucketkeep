@@ -110,6 +110,23 @@ impl State {
         self.revisions.values()
     }
 
+    /// `path` and every path inside it that has heads, by path.
+    pub fn paths_within<'a>(
+        &'a self,
+        path: &'a LogicalPath,
+    ) -> impl Iterator<Item = &'a LogicalPath> + 'a {
+        use std::ops::Bound::{Included, Unbounded};
+        let dir = format!("{path}/");
+        let exact = self.heads.get_key_value(path).map(|(p, _)| p);
+        // Everything inside `path` starts with `path/`, and those names sort together.
+        let inside = self
+            .heads
+            .range::<str, _>((Included(dir.as_str()), Unbounded))
+            .map(|(p, _)| p)
+            .take_while(move |p| p.as_str().starts_with(&dir));
+        exact.into_iter().chain(inside)
+    }
+
     /// A path's heads, oldest first.
     pub fn heads(&self, path: &LogicalPath) -> Vec<&Revision> {
         let mut out: Vec<&Revision> = self
