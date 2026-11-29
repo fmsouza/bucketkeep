@@ -10,8 +10,11 @@ use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
 use crate::{Error, Result};
 
 use super::conflict::{self, Policy, Resolution};
+use super::envelope::{EncryptionKey, Keys};
 use super::fold::{Conflict, State, equivalent};
+use super::oplog::OpLog;
 use super::record::is_hash;
+use super::snapshot::Snapshot;
 use super::{
     ChunkParams, ClientId, Commit, Hlc, Kind, LogicalPath, MAX_REVISIONS_PER_COMMIT, RevId,
     Revision, StateStore,
@@ -20,6 +23,8 @@ use super::{
 /// Layout version this engine writes and reads.
 pub const LAYOUT_FORMAT: u64 = 1;
 const STATE_FORMAT: u64 = 1;
+/// A reused blob older than this is rewritten (half of the shortest GC grace period).
+const BLOB_REFRESH_MS: u64 = super::maintenance::MIN_GC_GRACE_MS / 2;
 
 /// How a replica behaves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +39,12 @@ pub struct ReplicaOptions {
     pub inline_max: usize,
     /// Chunk sizes for larger content.
     pub chunk_params: ChunkParams,
+    /// Encrypt everything written (journal, snapshots, blobs, logs).
+    pub encryption: Option<EncryptionKey>,
+    /// Write an operation log under `.bucketkeep/logs/`.
+    pub oplog: bool,
+    /// Also keep every head as a plain object at its path (not with encryption).
+    pub mirror: bool,
 }
 
 impl Default for ReplicaOptions {
@@ -44,6 +55,9 @@ impl Default for ReplicaOptions {
             prefer_edit: true,
             inline_max: 4096,
             chunk_params: ChunkParams::default(),
+            encryption: None,
+            oplog: false,
+            mirror: false,
         }
     }
 }
@@ -121,15 +135,16 @@ struct Outbox {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Local {
-    hlc: Hlc,
-    next_seq: u64,
-    next_rev: u64,
-    cursors: BTreeMap<ClientId, u64>,
-    pending: Vec<Revision>,
+pub(super) struct Local {
+    pub(super) hlc: Hlc,
+    pub(super) next_seq: u64,
+    pub(super) next_rev: u64,
+    pub(super) cursors: BTreeMap<ClientId, u64>,
+    pub(super) pending: Vec<Revision>,
     outbox: Option<Outbox>,
-    conditional: Option<bool>,
+    pub(super) conditional: Option<bool>,
     adopted: bool,
+    pub(super) mirrored: BTreeMap<LogicalPath, RevId>,
 }
 
 impl Default for Local {
@@ -143,19 +158,24 @@ impl Default for Local {
             outbox: None,
             conditional: None,
             adopted: false,
+            mirrored: BTreeMap::new(),
         }
     }
 }
 
 /// A replica of one namespace in one bucket.
 pub struct Replica<T: Transport, S: StateStore> {
-    s3: S3Client<T>,
-    store: S,
-    opts: ReplicaOptions,
-    client: ClientId,
-    root: String,
-    local: Local,
-    state: State,
+    pub(super) s3: S3Client<T>,
+    pub(super) store: S,
+    pub(super) opts: ReplicaOptions,
+    pub(super) client: ClientId,
+    pub(super) root: String,
+    pub(super) local: Local,
+    pub(super) state: State,
+    pub(super) keys: Option<Keys>,
+    pub(super) log: Option<OpLog>,
+    pub(super) session: String,
+    pub(super) log_seq: u64,
 }
 
 impl<T: Transport, S: StateStore> std::fmt::Debug for Replica<T, S> {
@@ -221,6 +241,14 @@ impl Local {
             ),
             ("adopted", Value::from(self.adopted)),
             (
+                "mirrored",
+                Value::object(
+                    self.mirrored
+                        .iter()
+                        .map(|(p, r)| (p.to_string(), Value::from(r.as_str()))),
+                ),
+            ),
+            (
                 "revisions",
                 Value::Array(state.revisions().map(Revision::to_value).collect()),
             ),
@@ -279,17 +307,39 @@ impl Local {
             outbox,
             conditional: v.get("conditional").and_then(Value::as_bool),
             adopted: v.get("adopted").and_then(Value::as_bool).unwrap_or(false),
+            mirrored: v
+                .get("mirrored")
+                .and_then(Value::as_object)
+                .unwrap_or(&[])
+                .iter()
+                .map(|(p, r)| {
+                    let rev = r
+                        .as_str()
+                        .ok_or_else(|| Error::State("bad mirror entry".into()))?;
+                    Ok((LogicalPath::new(p)?, RevId::parse(rev)?))
+                })
+                .collect::<Result<_>>()?,
         };
         Ok((local, state))
     }
 }
 
-fn format_doc() -> String {
-    Value::object([
+const KEY_CHECK: &[u8] = b"bucketkeep key check";
+
+fn format_doc(keys: Option<&Keys>, key: &str) -> String {
+    let mut pairs = vec![
         ("format", Value::from(LAYOUT_FORMAT)),
         ("engine", Value::from("bucketkeep")),
-    ])
-    .to_json()
+        ("encrypted", Value::from(keys.is_some())),
+    ];
+    if let Some(k) = keys {
+        let check = k.seal(key, "key-check", KEY_CHECK);
+        pairs.push((
+            "key_check",
+            Value::from(crate::encoding::base64::encode(&check)),
+        ));
+    }
+    Value::object(pairs).to_json()
 }
 
 fn seq_of(key: &str) -> Option<u64> {
@@ -303,8 +353,14 @@ fn seq_of(key: &str) -> Option<u64> {
 
 impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Open a replica: load local state, check the bucket layout, probe store capabilities.
-    pub fn open(s3: S3Client<T>, opts: ReplicaOptions, mut store: S) -> Result<Self> {
+    pub fn open(mut s3: S3Client<T>, opts: ReplicaOptions, mut store: S) -> Result<Self> {
         validate_prefix(&opts.prefix)?;
+        if opts.mirror && opts.encryption.is_some() {
+            return Err(Error::invalid(
+                "options",
+                "mirror mode would store plaintext; it cannot be combined with encryption",
+            ));
+        }
         let client = ClientId::new(s3.config().client_id())?;
         let root = if opts.prefix.is_empty() {
             ".bucketkeep/".to_string()
@@ -319,6 +375,19 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
             None => (Local::default(), State::default()),
         };
+        let keys = opts.encryption.as_ref().map(Keys::derive);
+        let log = opts.oplog.then(|| {
+            let log = OpLog::new();
+            log.set_skip_prefix(&format!("{root}logs/"));
+            let sink = log.clone();
+            s3.set_observer(Some(Box::new(move |e| sink.record_s3(e))));
+            log
+        });
+        let session = Hlc {
+            physical_ms: s3.clock().now_ms(),
+            logical: 0,
+        }
+        .encode();
         let mut r = Self {
             s3,
             store,
@@ -327,6 +396,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             root,
             local,
             state,
+            keys,
+            log,
+            session,
+            log_seq: 0,
         };
         r.check_format()?;
         if r.local.conditional.is_none() {
@@ -336,7 +409,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             // Continue our own journal before writing anything: a replica whose state was lost
             // must not reuse sequence numbers or revision ids.
             let own = r.client.clone();
-            r.pull_client(&own, &mut SyncReport::default())?;
+            let mut snap = None;
+            r.pull_client_or_snapshot(&own, &mut SyncReport::default(), &mut snap)?;
             r.local.adopted = true;
         }
         r.save()?;
@@ -363,7 +437,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         &self.state
     }
 
-    fn save(&mut self) -> Result<()> {
+    pub(super) fn save(&mut self) -> Result<()> {
         let text = self
             .local
             .to_json(&self.client, &self.opts.prefix, &self.state);
@@ -378,12 +452,63 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         self.key(&format!("journal/{client}/{seq:016}.json"))
     }
 
-    fn blob_key(&self, hash: &str) -> String {
+    pub(super) fn blob_key(&self, hash: &str) -> String {
         self.key(&format!("blobs/{}/{hash}", &hash[..2]))
     }
 
-    fn conditional(&self) -> bool {
+    pub(super) fn conditional(&self) -> bool {
         self.local.conditional.unwrap_or(false)
+    }
+
+    /// Content id: SHA-256, or a keyed hash when encrypted.
+    pub(super) fn content_id(&self, data: &[u8]) -> String {
+        match &self.keys {
+            Some(k) => k.content_id(data),
+            None => sha_hex(data),
+        }
+    }
+
+    /// The bytes to store at `key` for `plaintext` (sealed when encrypted).
+    pub(super) fn seal_body(&self, key: &str, plaintext: &[u8]) -> Vec<u8> {
+        match &self.keys {
+            Some(k) => k.seal(key, &k.write_id(plaintext), plaintext),
+            None => plaintext.to_vec(),
+        }
+    }
+
+    /// The plaintext of bytes read from `key`.
+    pub(super) fn open_body(&self, key: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        match &self.keys {
+            Some(k) => k.open(key, &data),
+            None => Ok(data),
+        }
+    }
+
+    /// Read and open `key`; `None` if it does not exist.
+    pub(super) fn get_body(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        match self.s3.get_object(GetObject::new(key)) {
+            Ok(o) => self.open_body(key, o.body).map(Some),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Seal and write `key`.
+    pub(super) fn put_body(
+        &mut self,
+        key: &str,
+        plaintext: &[u8],
+        content_type: &str,
+    ) -> Result<()> {
+        let mut put = PutObject::new(key, self.seal_body(key, plaintext));
+        put.content_type = Some(content_type.into());
+        self.s3.put_object(put).map(|_| ())
+    }
+
+    pub(super) fn log_engine(&self, op: &str, path: &str) {
+        if let Some(log) = &self.log {
+            log.record_engine(self.now_ms(), op, path);
+        }
     }
 
     fn check_format(&mut self) -> Result<()> {
@@ -391,14 +516,18 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let body = match self.s3.get_object(GetObject::new(key.as_str())) {
             Ok(out) => out.body,
             Err(Error::NotFound(_)) => {
-                let mut put = PutObject::new(key.as_str(), format_doc().into_bytes());
+                let doc = format_doc(self.keys.as_ref(), &key);
+                let mut put = PutObject::new(key.as_str(), doc.into_bytes());
                 put.if_none_match = Some("*".into());
                 put.content_type = Some("application/json".into());
                 match self.s3.put_object(put) {
-                    Ok(_) | Err(Error::Precondition) => {}
+                    Ok(_) => return Ok(()),
+                    // Someone else created it first: check theirs.
+                    Err(Error::Precondition) => {
+                        self.s3.get_object(GetObject::new(key.as_str()))?.body
+                    }
                     Err(e) => return Err(e),
                 }
-                return Ok(());
             }
             Err(e) => return Err(e),
         };
@@ -407,11 +536,38 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             .and_then(|t| json::parse(&t).ok())
             .ok_or_else(|| Error::Unsupported("format.json is unreadable".into()))?;
         match doc.get("format").and_then(Value::as_u64) {
-            Some(LAYOUT_FORMAT) => Ok(()),
+            Some(LAYOUT_FORMAT) => self.check_key(&doc, &key),
             Some(n) => Err(Error::Unsupported(format!(
                 "bucket layout {n} is newer than this engine ({LAYOUT_FORMAT})"
             ))),
             None => Err(Error::Unsupported("format.json has no format".into())),
+        }
+    }
+
+    fn check_key(&self, doc: &Value, key: &str) -> Result<()> {
+        let encrypted = doc
+            .get("encrypted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match (&self.keys, encrypted) {
+            (None, false) => Ok(()),
+            (None, true) => Err(Error::Unsupported(
+                "the bucket is encrypted; an encryption key is required".into(),
+            )),
+            (Some(_), false) => Err(Error::Unsupported(
+                "the bucket is not encrypted; open it without a key".into(),
+            )),
+            (Some(k), true) => {
+                let check = doc
+                    .get("key_check")
+                    .and_then(Value::as_str)
+                    .and_then(|c| crate::encoding::base64::decode(c).ok())
+                    .ok_or_else(|| Error::Unsupported("format.json has no key check".into()))?;
+                match k.open(key, &check) {
+                    Ok(pt) if pt == KEY_CHECK => Ok(()),
+                    _ => Err(Error::Crypto("wrong encryption key")),
+                }
+            }
         }
     }
 
@@ -430,7 +586,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(false)
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(super) fn now_ms(&self) -> u64 {
         self.s3
             .clock()
             .now_ms()
@@ -505,11 +661,20 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 
     fn upload_blob(&mut self, hash: &str, data: &[u8]) -> Result<()> {
         let key = self.blob_key(hash);
-        if self.s3.head_object(&key)?.is_some() {
-            return Ok(());
+        let mut refresh = false;
+        if let Some(head) = self.s3.head_object(&key)? {
+            // A blob found in place may be unreferenced and close to garbage collection; rewrite
+            // an old one so its age restarts before a commit references it again.
+            let age = head
+                .last_modified
+                .map_or(u64::MAX, |t| self.now_ms().saturating_sub(t.as_ms()));
+            if age < BLOB_REFRESH_MS {
+                return Ok(());
+            }
+            refresh = true;
         }
-        let mut put = PutObject::new(key, data.to_vec());
-        if self.conditional() {
+        let mut put = PutObject::new(key.as_str(), self.seal_body(&key, data));
+        if self.conditional() && !refresh {
             put.if_none_match = Some("*".into());
         }
         match self.s3.put_object(put) {
@@ -521,21 +686,21 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// Store content (inline or as blobs) on `r`.
     fn attach_content(&mut self, r: &mut Revision, data: &[u8]) -> Result<()> {
         r.size = data.len() as u64;
-        r.content_hash = Some(sha_hex(data));
+        r.content_hash = Some(self.content_id(data));
         if data.len() <= self.opts.inline_max {
             r.inline = Some(data.to_vec());
             return Ok(());
         }
         for range in super::chunker::chunks(data, self.opts.chunk_params)? {
             let chunk = &data[range];
-            let hash = sha_hex(chunk);
+            let hash = self.content_id(chunk);
             self.upload_blob(&hash, chunk)?;
             r.chunks.push(hash);
         }
         Ok(())
     }
 
-    fn content_of(&mut self, r: &Revision) -> Result<Vec<u8>> {
+    pub(super) fn content_of(&mut self, r: &Revision) -> Result<Vec<u8>> {
         let data = match &r.inline {
             Some(d) => d.clone(),
             None => {
@@ -545,14 +710,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                         return Err(Error::Integrity(format!("bad chunk id `{hash}`")));
                     }
                     let key = self.blob_key(&hash);
-                    let body = match self.s3.get_object(GetObject::new(key)) {
-                        Ok(o) => o.body,
+                    let body = match self.s3.get_object(GetObject::new(key.as_str())) {
+                        Ok(o) => self.open_body(&key, o.body).map_err(|_| {
+                            Error::Integrity(format!("chunk {hash} cannot be decrypted"))
+                        })?,
                         Err(Error::NotFound(_)) => {
                             return Err(Error::Integrity(format!("chunk {hash} is missing")));
                         }
                         Err(e) => return Err(e),
                     };
-                    if sha_hex(&body) != hash {
+                    if self.content_id(&body) != hash {
                         return Err(Error::Integrity(format!(
                             "chunk {hash} does not match its hash"
                         )));
@@ -565,7 +732,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         if data.len() as u64 != r.size
             || r.content_hash
                 .as_deref()
-                .is_some_and(|h| h != sha_hex(&data))
+                .is_some_and(|h| h != self.content_id(&data))
         {
             return Err(Error::Integrity(format!(
                 "content of {} does not match its record",
@@ -575,7 +742,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(data)
     }
 
-    fn live(&self, path: &LogicalPath) -> Option<&Revision> {
+    pub(super) fn live(&self, path: &LogicalPath) -> Option<&Revision> {
         self.state
             .current_with(path, self.opts.prefer_edit)
             .filter(|r| r.kind != Kind::Tombstone)
@@ -588,6 +755,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         self.attach_content(&mut r, data)?;
         let id = r.rev.clone();
         self.stage(vec![r])?;
+        self.log_engine("put", path.as_str());
         Ok(id)
     }
 
@@ -597,6 +765,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let r = self.blank(&path, Kind::Dir, &opts);
         let id = r.rev.clone();
         self.stage(vec![r])?;
+        self.log_engine("put_dir", path.as_str());
         Ok(id)
     }
 
@@ -613,6 +782,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         r.target = Some(target.to_string());
         let id = r.rev.clone();
         self.stage(vec![r])?;
+        self.log_engine("put_symlink", path.as_str());
         Ok(id)
     }
 
@@ -704,7 +874,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         for r in doomed {
             out.push(self.blank(&r.path, Kind::Tombstone, &PutOptions::default()));
         }
-        self.stage(out)
+        self.stage(out)?;
+        self.log_engine("delete", path.as_str());
+        Ok(())
     }
 
     /// Rename a path (and everything under it), reusing the stored content.
@@ -728,7 +900,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             out.push(moved);
             out.push(self.blank(&r.path, Kind::Tombstone, &PutOptions::default()));
         }
-        self.stage(out)
+        self.stage(out)?;
+        self.log_engine("rename", &format!("{from} -> {to}"));
+        Ok(())
     }
 
     /// Every revision of a path, newest first.
@@ -752,6 +926,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let r = self.derive(&path, &old, parents);
         let id = r.rev.clone();
         self.stage(vec![r])?;
+        self.log_engine("restore", path.as_str());
         Ok(id)
     }
 
@@ -792,6 +967,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             .into_iter()
             .find(|c| c.path == path)
             .ok_or_else(|| Error::invalid("resolve", format!("`{path}` has no conflict")))?;
+        self.log_engine("resolve", path.as_str());
         match choice {
             Choice::Keep(rev) => {
                 if !conflict.heads.contains(&rev) {
@@ -826,7 +1002,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    fn journal_clients(&mut self) -> Result<BTreeSet<ClientId>> {
+    pub(super) fn journal_clients(&mut self) -> Result<BTreeSet<ClientId>> {
         let prefix = self.key("journal/");
         let mut req = ListObjectsV2 {
             prefix: prefix.clone(),
@@ -851,9 +1027,12 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    fn read_journal(&mut self, key: &str) -> Result<Option<String>> {
+    pub(super) fn read_journal(&mut self, key: &str) -> Result<Option<String>> {
         match self.s3.get_object(GetObject::new(key)) {
-            Ok(o) => Ok(String::from_utf8(o.body).ok()),
+            Ok(o) => Ok(self
+                .open_body(key, o.body)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())),
             Err(Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -923,6 +1102,56 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         Ok(())
     }
 
+    /// Pull `c`; if its journal was pruned past our cursor, adopt the newest snapshot that covers
+    /// the gap and continue from there. `snap` caches the snapshot across clients.
+    pub(super) fn pull_client_or_snapshot(
+        &mut self,
+        c: &ClientId,
+        report: &mut SyncReport,
+        snap: &mut Option<Option<Snapshot>>,
+    ) -> Result<()> {
+        let before = report.gaps.len();
+        self.pull_client(c, report)?;
+        let Some(&(_, missing)) = report.gaps.get(before) else {
+            return Ok(());
+        };
+        if snap.is_none() {
+            *snap = Some(self.newest_snapshot()?);
+        }
+        let covering = snap
+            .as_ref()
+            .and_then(Option::as_ref)
+            .filter(|s| s.cursors.get(c).copied().unwrap_or(0) >= missing)
+            .cloned();
+        let Some(s) = covering else {
+            return Ok(());
+        };
+        report.gaps.truncate(before);
+        self.adopt_snapshot(&s);
+        self.pull_client(c, report)
+    }
+
+    /// Merge a snapshot's revisions and cursors into the local state.
+    pub(super) fn adopt_snapshot(&mut self, s: &Snapshot) {
+        let now = self.now_ms();
+        self.local.hlc = self.local.hlc.observe(s.hlc, now);
+        for r in &s.revisions {
+            if r.client == self.client
+                && let Ok((_, _, n)) = r.rev.parts()
+            {
+                self.local.next_rev = self.local.next_rev.max(n + 1);
+            }
+            self.state.insert(r.clone());
+        }
+        for (c, &seq) in &s.cursors {
+            let cur = self.local.cursors.entry(c.clone()).or_insert(0);
+            *cur = (*cur).max(seq);
+            if *c == self.client {
+                self.local.next_seq = self.local.next_seq.max(seq + 1);
+            }
+        }
+    }
+
     fn observe(&mut self, commit: &Commit, report: &mut SyncReport) {
         let now = self.now_ms();
         let server = self.s3.server_time_ms().unwrap_or(now);
@@ -960,8 +1189,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     /// writes are staged for the next push).
     pub fn pull(&mut self) -> Result<SyncReport> {
         let mut report = SyncReport::default();
+        let mut snap = None;
         for c in self.journal_clients()? {
-            self.pull_client(&c, &mut report)?;
+            self.pull_client_or_snapshot(&c, &mut report, &mut snap)?;
         }
         self.local.adopted = true;
         self.settle(&mut report)?;
@@ -1008,7 +1238,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             written = true;
         }
         if !written {
-            let mut put = PutObject::new(key.as_str(), ob.body.clone().into_bytes());
+            let mut put = PutObject::new(key.as_str(), self.seal_body(&key, ob.body.as_bytes()));
             put.content_type = Some("application/json".into());
             if self.conditional() {
                 put.if_none_match = Some("*".into());
@@ -1046,9 +1276,17 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    /// Pull, settle and push.
+    /// Pull, settle and push (then refresh the mirror and flush the operation log).
     pub fn sync(&mut self) -> Result<SyncReport> {
-        self.push()
+        let report = self.push();
+        let finished = match report {
+            Ok(r) => self.mirror().map(|()| r),
+            Err(e) => Err(e),
+        };
+        let flushed = self.flush_log();
+        let r = finished?;
+        flushed?;
+        Ok(r)
     }
 
     /// Changes staged but not yet pushed.
@@ -1065,3 +1303,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 #[cfg(test)]
 #[path = "replica_test.rs"]
 mod tests;
+
+impl<T: Transport, S: StateStore> Drop for Replica<T, S> {
+    fn drop(&mut self) {
+        // Best effort: a failed flush leaves the records unwritten, never the replica broken.
+        let _ = self.flush_log();
+    }
+}

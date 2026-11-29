@@ -1,0 +1,451 @@
+use std::sync::Arc;
+
+use super::*;
+use crate::http::Method;
+use crate::s3::{Config, Credentials, S3Client};
+use crate::sync::{EncryptionKey, MemoryStateStore, PutOptions, Replica, ReplicaOptions};
+use crate::testing::MemoryS3;
+use crate::time::FixedClock;
+
+const T0: u64 = 1_764_400_000_000;
+const HOUR: u64 = 3_600_000;
+
+struct Net {
+    server: MemoryS3,
+    clock: Arc<FixedClock>,
+}
+
+fn net() -> Net {
+    let clock = Arc::new(FixedClock::new(T0));
+    let server = MemoryS3::new(clock.clone());
+    server.add_credentials("ak", "super-secret-key");
+    server.create_bucket("bkt");
+    Net { server, clock }
+}
+
+fn open_with(net: &Net, id: &str, opts: ReplicaOptions) -> Replica<MemoryS3, MemoryStateStore> {
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "super-secret-key"),
+    )
+    .unwrap();
+    Replica::open(
+        S3Client::with_clock(config, net.server.clone(), net.clock.clone()),
+        opts,
+        MemoryStateStore::new(),
+    )
+    .unwrap()
+}
+
+fn try_open(
+    net: &Net,
+    id: &str,
+    opts: ReplicaOptions,
+) -> crate::Result<Replica<MemoryS3, MemoryStateStore>> {
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "super-secret-key"),
+    )
+    .unwrap();
+    Replica::open(
+        S3Client::with_clock(config, net.server.clone(), net.clock.clone()),
+        opts,
+        MemoryStateStore::new(),
+    )
+}
+
+fn keys_under(net: &Net, prefix: &str) -> Vec<String> {
+    net.server
+        .keys("bkt")
+        .into_iter()
+        .filter(|k| k.starts_with(prefix))
+        .collect()
+}
+
+fn small() -> ReplicaOptions {
+    ReplicaOptions {
+        inline_max: 16,
+        chunk_params: crate::sync::ChunkParams {
+            min: 64,
+            avg: 256,
+            max: 1024,
+        },
+        ..ReplicaOptions::default()
+    }
+}
+
+fn bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut g = crate::rand::SplitMix64::new(seed);
+    (0..len).map(|_| g.next_u64() as u8).collect()
+}
+
+#[test]
+fn bootstraps_from_snapshot_when_journal_was_pruned() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    for i in 0..5u8 {
+        a.put(&format!("f{i}"), &[i], PutOptions::default())
+            .unwrap();
+        a.sync().unwrap();
+    }
+    a.compact(&CompactOptions::default()).unwrap();
+    a.put("f5", b"5", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let report = a.compact(&CompactOptions::default()).unwrap();
+    // Act
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    b.sync().unwrap();
+    // Assert
+    assert!(report.journal_deleted >= 5, "{report:?}");
+    assert_eq!(b.list("").len(), 6);
+    assert_eq!(b.get("f0").unwrap(), [0]);
+}
+
+#[test]
+fn catches_up_when_replica_cursor_falls_below_pruned_journal() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    a.put("early", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    for i in 0..4u8 {
+        a.put(&format!("late{i}"), &[i], PutOptions::default())
+            .unwrap();
+        a.sync().unwrap();
+        a.compact(&CompactOptions::default()).unwrap();
+    }
+    // Act
+    let report = b.sync().unwrap();
+    // Assert
+    assert!(report.gaps.is_empty(), "{report:?}");
+    assert_eq!(b.list("").len(), 5);
+}
+
+#[test]
+fn continues_sequence_when_own_journal_was_pruned_and_state_lost() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    for i in 0..3u8 {
+        a.put(&format!("f{i}"), &[i], PutOptions::default())
+            .unwrap();
+        a.sync().unwrap();
+        a.compact(&CompactOptions::default()).unwrap();
+    }
+    drop(a);
+    // Act
+    let mut again = open_with(&net, "a", ReplicaOptions::default());
+    again.put("next", b"n", PutOptions::default()).unwrap();
+    again.sync().unwrap();
+    // Assert
+    assert_eq!(again.list("").len(), 4);
+    assert!(
+        keys_under(&net, ".bucketkeep/journal/a/")
+            .contains(&".bucketkeep/journal/a/0000000000000004.json".to_string())
+    );
+}
+
+#[test]
+fn deletes_only_old_unreferenced_blobs_when_collecting_garbage() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    a.put("keep.bin", &bytes(3_000, 1), PutOptions::default())
+        .unwrap();
+    a.put("drop.bin", &bytes(3_000, 2), PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    a.put("drop.bin", b"tiny now", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let keep_one = CompactOptions {
+        retention: Retention {
+            keep_last: Some(1),
+            keep_newer_than_ms: None,
+        },
+    };
+    a.compact(&keep_one).unwrap();
+    a.compact(&keep_one).unwrap();
+    let before = keys_under(&net, ".bucketkeep/blobs/").len();
+    // Act
+    let young = a.gc(24 * HOUR).unwrap();
+    net.clock.advance(25 * HOUR);
+    let old = a.gc(24 * HOUR).unwrap();
+    // Assert
+    assert_eq!(young.deleted, 0);
+    assert!(old.deleted > 0);
+    assert_eq!(
+        keys_under(&net, ".bucketkeep/blobs/").len(),
+        before - old.deleted
+    );
+    let mut b = open_with(&net, "b", small());
+    b.sync().unwrap();
+    assert_eq!(b.get("keep.bin").unwrap(), bytes(3_000, 1));
+}
+
+#[test]
+fn refuses_maintenance_when_another_replica_holds_the_lease() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    let _held = a.acquire_lease("compact", 60_000).unwrap();
+    // Act
+    let out = b.compact(&CompactOptions::default());
+    // Assert
+    assert!(matches!(out, Err(crate::Error::Conflict(_))));
+}
+
+#[test]
+fn logs_operations_without_secrets_when_oplog_is_on() {
+    // Arrange
+    let net = net();
+    let opts = ReplicaOptions {
+        oplog: true,
+        ..ReplicaOptions::default()
+    };
+    let mut a = open_with(&net, "a", opts);
+    // Act
+    a.put("notes/a.md", b"CONTENT-MARKER", PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    // Assert
+    let segments = keys_under(&net, ".bucketkeep/logs/a/");
+    assert!(!segments.is_empty());
+    let text: String = segments
+        .iter()
+        .map(|k| String::from_utf8(net.server.object("bkt", k).unwrap()).unwrap())
+        .collect();
+    assert!(text.contains("PutObject"));
+    assert!(text.contains(r#""op":"put""#));
+    assert!(!text.contains("super-secret-key"));
+    assert!(!text.contains("Signature"));
+    assert!(!text.contains("CONTENT-MARKER"));
+}
+
+#[test]
+fn writes_no_log_when_oplog_is_off() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    // Act
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Assert
+    assert!(keys_under(&net, ".bucketkeep/logs/").is_empty());
+}
+
+fn encrypted() -> ReplicaOptions {
+    ReplicaOptions {
+        encryption: Some(EncryptionKey::from_bytes([9u8; 32])),
+        oplog: true,
+        ..small()
+    }
+}
+
+#[test]
+fn stores_no_plaintext_when_encryption_is_on() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", encrypted());
+    let mut b = open_with(&net, "b", encrypted());
+    let big = [b"BIGSECRET-".repeat(400), bytes(1_000, 3)].concat();
+    // Act
+    a.put(
+        "private/diary-entry.txt",
+        b"SMALLSECRET",
+        PutOptions::default(),
+    )
+    .unwrap();
+    a.put("private/big-file.bin", &big, PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    a.compact(&CompactOptions::default()).unwrap();
+    b.sync().unwrap();
+    // Assert
+    let all = net.server.all_bytes();
+    for needle in [
+        &b"diary-entry"[..],
+        b"big-file",
+        b"SMALLSECRET",
+        b"BIGSECRET",
+        b"private/",
+    ] {
+        assert!(
+            !all.windows(needle.len()).any(|w| w == needle),
+            "{}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+    assert_eq!(b.get("private/diary-entry.txt").unwrap(), b"SMALLSECRET");
+    assert_eq!(b.get("private/big-file.bin").unwrap(), big);
+}
+
+#[test]
+fn refuses_open_when_encryption_key_is_wrong() {
+    // Arrange
+    let net = net();
+    drop(open_with(&net, "a", encrypted()));
+    let wrong = ReplicaOptions {
+        encryption: Some(EncryptionKey::from_bytes([1u8; 32])),
+        ..ReplicaOptions::default()
+    };
+    // Act
+    let bad_key = try_open(&net, "b", wrong);
+    let no_key = try_open(&net, "c", ReplicaOptions::default());
+    // Assert
+    assert!(
+        matches!(bad_key, Err(crate::Error::Crypto(_))),
+        "{bad_key:?}"
+    );
+    assert!(
+        matches!(no_key, Err(crate::Error::Unsupported(_))),
+        "{no_key:?}"
+    );
+}
+
+#[test]
+fn refuses_key_when_bucket_is_not_encrypted() {
+    // Arrange
+    let net = net();
+    drop(open_with(&net, "a", ReplicaOptions::default()));
+    // Act
+    let out = try_open(&net, "b", encrypted());
+    // Assert
+    assert!(matches!(out, Err(crate::Error::Unsupported(_))));
+}
+
+#[test]
+fn materializes_heads_as_plain_objects_when_mirror_is_on() {
+    // Arrange
+    let net = net();
+    let opts = ReplicaOptions {
+        mirror: true,
+        ..small()
+    };
+    let mut a = open_with(&net, "a", opts);
+    let big = bytes(3_000, 4);
+    // Act
+    a.put("docs/a.md", b"hello", PutOptions::default()).unwrap();
+    a.put("docs/big.bin", &big, PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let after_put = (
+        net.server.object("bkt", "docs/a.md"),
+        net.server.object("bkt", "docs/big.bin"),
+    );
+    a.delete("docs/a.md").unwrap();
+    a.sync().unwrap();
+    // Assert
+    assert_eq!(after_put.0.as_deref(), Some(&b"hello"[..]));
+    assert_eq!(after_put.1, Some(big));
+    assert!(net.server.object("bkt", "docs/a.md").is_none());
+}
+
+#[test]
+fn refuses_mirror_when_encryption_is_on() {
+    // Arrange
+    let net = net();
+    let opts = ReplicaOptions {
+        mirror: true,
+        ..encrypted()
+    };
+    // Act
+    let out = try_open(&net, "a", opts);
+    // Assert
+    assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
+}
+
+#[test]
+fn skips_unchanged_heads_when_mirror_syncs_again() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(
+        &net,
+        "a",
+        ReplicaOptions {
+            mirror: true,
+            ..ReplicaOptions::default()
+        },
+    );
+    a.put("p", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    net.server.clear_requests();
+    // Act
+    a.sync().unwrap();
+    // Assert
+    let mirror_puts = net
+        .server
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Put && r.path == "/bkt/p")
+        .count();
+    assert_eq!(mirror_puts, 0);
+}
+
+#[test]
+fn keeps_reused_blob_when_gc_runs_before_the_reusing_commit() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    let mut b = open_with(&net, "b", small());
+    let data = bytes(3_000, 5);
+    a.put("x.bin", &data, PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    a.delete("x.bin").unwrap();
+    a.sync().unwrap();
+    let all = CompactOptions {
+        retention: Retention {
+            keep_last: Some(1),
+            keep_newer_than_ms: None,
+        },
+    };
+    a.compact(&all).unwrap();
+    a.compact(&all).unwrap();
+    net.clock.advance(25 * HOUR);
+    a.put("again.bin", &data, PutOptions::default()).unwrap();
+    // Act
+    b.gc(24 * HOUR).unwrap();
+    a.sync().unwrap();
+    // Assert
+    let mut c = open_with(&net, "c", small());
+    c.sync().unwrap();
+    assert_eq!(c.get("again.bin").unwrap(), data);
+}
+
+#[test]
+fn refuses_gc_when_grace_is_shorter_than_twelve_hours() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    // Act
+    let out = a.gc(11 * HOUR);
+    // Assert
+    assert!(matches!(out, Err(crate::Error::InvalidInput { .. })));
+}
+
+#[test]
+fn sees_quiet_client_when_its_journal_was_compacted() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", ReplicaOptions::default());
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    a.put("a.txt", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    let mut x = open_with(&net, "x", ReplicaOptions::default());
+    x.put("x.txt", b"quiet", PutOptions::default()).unwrap();
+    x.sync().unwrap();
+    a.compact(&CompactOptions::default()).unwrap();
+    a.compact(&CompactOptions::default()).unwrap();
+    // Act
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("x.txt").unwrap(), b"quiet");
+}

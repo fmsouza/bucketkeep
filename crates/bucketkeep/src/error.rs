@@ -58,7 +58,7 @@ pub enum Error {
     State(String),
     /// The store or the bucket layout lacks something this operation needs.
     Unsupported(String),
-    /// A sync conflict that the chosen policy leaves to the caller.
+    /// A sync conflict left to the caller, or maintenance blocked by another replica.
     Conflict(String),
 }
 
@@ -123,7 +123,7 @@ impl fmt::Display for Error {
             ),
             Self::State(why) => write!(f, "local state: {why}"),
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
-            Self::Conflict(path) => write!(f, "unresolved conflict at {path}"),
+            Self::Conflict(why) => write!(f, "conflict: {why}"),
         }
     }
 }

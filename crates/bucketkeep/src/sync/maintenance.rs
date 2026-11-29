@@ -1,0 +1,342 @@
+//! Compaction, garbage collection, the operation log and mirror mode.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::http::Transport;
+use crate::s3::PutObject;
+use crate::{Error, Result};
+
+use super::lease::Lease;
+use super::replica::Replica;
+use super::snapshot::{Retention, Snapshot, retain};
+use super::{ClientId, Commit, Kind, LogicalPath, Revision, StateStore};
+
+/// How long maintenance holds its lease.
+const LEASE_TTL_MS: u64 = 10 * 60 * 1000;
+/// The shortest garbage-collection grace period: twice the age at which a reused blob is
+/// rewritten, so a writer always has hours to commit a reference to a blob it found in place.
+pub const MIN_GC_GRACE_MS: u64 = 12 * 60 * 60 * 1000;
+/// How many snapshots compaction keeps.
+const KEEP_SNAPSHOTS: usize = 2;
+
+/// What [`Replica::compact`] does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactOptions {
+    /// Which old revisions to keep (heads are always kept).
+    pub retention: Retention,
+}
+
+/// What a compaction did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactReport {
+    /// The snapshot written.
+    pub snapshot_key: String,
+    /// Revisions in it.
+    pub revisions_kept: usize,
+    /// Journal entries deleted (those the previous snapshot already covered).
+    pub journal_deleted: usize,
+    /// Older snapshots deleted.
+    pub snapshots_deleted: usize,
+}
+
+/// What a garbage collection did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcReport {
+    /// Blobs looked at.
+    pub scanned: usize,
+    /// Blobs still referenced.
+    pub referenced: usize,
+    /// Unreferenced blobs deleted (older than the grace period).
+    pub deleted: usize,
+}
+
+fn valid_lease_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn chunks_of<'a>(revisions: impl Iterator<Item = &'a Revision>, into: &mut BTreeSet<String>) {
+    for r in revisions {
+        into.extend(r.chunks.iter().cloned());
+    }
+}
+
+impl<T: Transport, S: StateStore> Replica<T, S> {
+    /// Take the advisory lease `name` (lowercase letters, digits and `-`) for `ttl_ms`.
+    /// Fails with [`Error::Conflict`] while another replica holds it.
+    pub fn acquire_lease(&mut self, name: &str, ttl_ms: u64) -> Result<Lease> {
+        if !valid_lease_name(name) {
+            return Err(Error::invalid("lease name", "use 1-64 of a-z, 0-9 and -"));
+        }
+        let key = self.key(&format!("leases/{name}.json"));
+        let holder = self.client.to_string();
+        let conditional = self.conditional();
+        Lease::acquire(&mut self.s3, &key, &holder, ttl_ms, conditional)
+    }
+
+    /// Give a lease back.
+    pub fn release_lease(&mut self, lease: Lease) -> Result<()> {
+        lease.release(&mut self.s3)
+    }
+
+    fn with_lease<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let lease = self.acquire_lease("compact", LEASE_TTL_MS)?;
+        let out = f(self);
+        let released = lease.release(&mut self.s3);
+        let value = out?;
+        released?;
+        Ok(value)
+    }
+
+    fn snapshot_keys(&mut self) -> Result<Vec<String>> {
+        let prefix = self.key("snapshots/");
+        let mut keys: Vec<String> = self
+            .s3
+            .list_all(&prefix, None)?
+            .into_iter()
+            .map(|o| o.key)
+            .filter(|k| k.ends_with(".json"))
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+
+    fn read_snapshot(&mut self, key: &str) -> Result<Option<Snapshot>> {
+        let body = match self.get_body(key) {
+            Ok(Some(b)) => b,
+            Ok(None) | Err(Error::Crypto(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(String::from_utf8(body)
+            .ok()
+            .and_then(|t| Snapshot::from_json(&t).ok()))
+    }
+
+    /// The newest readable snapshot, if any.
+    pub(super) fn newest_snapshot(&mut self) -> Result<Option<Snapshot>> {
+        for key in self.snapshot_keys()?.iter().rev() {
+            if let Some(s) = self.read_snapshot(key)? {
+                return Ok(Some(s));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Sync, write a snapshot of the state (old revisions dropped per `opts.retention`), delete
+    /// the journal entries the previous snapshot covered (each client's newest entry stays) and
+    /// all but the newest two snapshots. Runs under the `compact` lease.
+    pub fn compact(&mut self, opts: &CompactOptions) -> Result<CompactReport> {
+        self.with_lease(|r| r.compact_held(opts))
+    }
+
+    fn compact_held(&mut self, opts: &CompactOptions) -> Result<CompactReport> {
+        let synced = self.sync()?;
+        if !synced.gaps.is_empty() || self.pending() > 0 {
+            return Err(Error::Conflict(
+                "the journal has gaps or unpushed changes; not compacting".into(),
+            ));
+        }
+        let previous_keys = self.snapshot_keys()?;
+        let mut previous = None;
+        for key in previous_keys.iter().rev() {
+            if let Some(s) = self.read_snapshot(key)? {
+                previous = Some(s);
+                break;
+            }
+        }
+        self.state = retain(&self.state, &opts.retention);
+        self.local.hlc = self.local.hlc.tick(self.now_ms());
+        let hlc = self.local.hlc;
+        self.save()?;
+        let snap = Snapshot::of(
+            &self.state,
+            self.local.cursors.clone(),
+            hlc,
+            self.client.clone(),
+        );
+        let snapshot_key = self.key(&format!("snapshots/{}-{}.json", hlc.encode(), self.client));
+        self.put_body(&snapshot_key, snap.to_json().as_bytes(), "application/json")?;
+
+        let mut journal_deleted = 0;
+        if let Some(prev) = previous {
+            for (c, &upto) in &prev.cursors {
+                journal_deleted += self.prune_journal(c, upto)?;
+            }
+        }
+        let mut all = previous_keys;
+        all.push(snapshot_key.clone());
+        all.sort();
+        all.dedup();
+        let doomed: Vec<String> = all[..all.len().saturating_sub(KEEP_SNAPSHOTS)].to_vec();
+        let snapshots_deleted = self.delete_keys(&doomed)?;
+        Ok(CompactReport {
+            snapshot_key,
+            revisions_kept: snap.revisions.len(),
+            journal_deleted,
+            snapshots_deleted,
+        })
+    }
+
+    fn prune_journal(&mut self, c: &ClientId, upto: u64) -> Result<usize> {
+        let keys: Vec<String> = self
+            .s3
+            .list_all(&self.key(&format!("journal/{c}/")), None)?
+            .into_iter()
+            .map(|o| o.key)
+            .collect();
+        let newest = keys.iter().filter_map(|k| seq_of(k)).max().unwrap_or(0);
+        let doomed: Vec<String> = keys
+            .into_iter()
+            .filter(|k| seq_of(k).is_some_and(|s| s <= upto && s < newest))
+            .collect();
+        self.delete_keys(&doomed)
+    }
+
+    fn delete_keys(&mut self, keys: &[String]) -> Result<usize> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let out = self.s3.delete_objects(&refs)?;
+        if let Some(f) = out.errors.first() {
+            return Err(Error::Transport(format!(
+                "could not delete {}: {}",
+                f.key, f.code
+            )));
+        }
+        Ok(keys.len())
+    }
+
+    /// Delete blobs that nothing references and that are older than `grace_ms` (at least
+    /// [`MIN_GC_GRACE_MS`]). References come from the newest snapshot, every journal entry still
+    /// in the bucket and this replica's own state. Runs under the `compact` lease and refuses to
+    /// run while any journal entry is missing or unreadable.
+    pub fn gc(&mut self, grace_ms: u64) -> Result<GcReport> {
+        if grace_ms < MIN_GC_GRACE_MS {
+            return Err(Error::invalid("gc grace", "must be at least 12 hours"));
+        }
+        self.with_lease(|r| r.gc_held(grace_ms))
+    }
+
+    fn gc_held(&mut self, grace_ms: u64) -> Result<GcReport> {
+        let pulled = self.pull()?;
+        if !pulled.gaps.is_empty() {
+            return Err(Error::Conflict(
+                "the journal has gaps; not collecting".into(),
+            ));
+        }
+        let mut live = BTreeSet::new();
+        chunks_of(self.state.revisions(), &mut live);
+        if let Some(s) = self.newest_snapshot()? {
+            chunks_of(s.revisions.iter(), &mut live);
+        }
+        for c in self.journal_clients()? {
+            let keys = self
+                .s3
+                .list_all(&self.key(&format!("journal/{c}/")), None)?;
+            for key in keys.into_iter().map(|o| o.key) {
+                let commit = self
+                    .read_journal(&key)?
+                    .and_then(|body| Commit::from_json(&body).ok())
+                    .ok_or_else(|| {
+                        Error::Conflict(format!("{key} is unreadable; not collecting"))
+                    })?;
+                chunks_of(commit.revisions.iter(), &mut live);
+            }
+        }
+        let now = self.now_ms();
+        let blobs = self.s3.list_all(&self.key("blobs/"), None)?;
+        let scanned = blobs.len();
+        let mut referenced = 0;
+        let mut doomed = Vec::new();
+        for o in blobs {
+            let id = o.key.rsplit('/').next().unwrap_or_default();
+            if live.contains(id) {
+                referenced += 1;
+            } else if o
+                .last_modified
+                .is_some_and(|t| now.saturating_sub(t.as_ms()) > grace_ms)
+            {
+                doomed.push(o.key);
+            }
+        }
+        let deleted = self.delete_keys(&doomed)?;
+        Ok(GcReport {
+            scanned,
+            referenced,
+            deleted,
+        })
+    }
+
+    fn mirror_key(&self, path: &LogicalPath) -> String {
+        if self.opts.prefix.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}/{path}", self.opts.prefix)
+        }
+    }
+
+    /// Mirror mode: keep each live file's content as a plain object at its path.
+    pub(super) fn mirror(&mut self) -> Result<()> {
+        if !self.opts.mirror {
+            return Ok(());
+        }
+        let live: BTreeMap<LogicalPath, Revision> = self
+            .state
+            .paths()
+            .filter_map(|p| self.live(p))
+            .filter(|r| r.kind == Kind::File)
+            .map(|r| (r.path.clone(), r.clone()))
+            .collect();
+        for (path, r) in &live {
+            if self.local.mirrored.get(path) == Some(&r.rev) {
+                continue;
+            }
+            let data = self.content_of(r)?;
+            let key = self.mirror_key(path);
+            self.s3.put_object(PutObject::new(key, data))?;
+            self.local.mirrored.insert(path.clone(), r.rev.clone());
+            self.save()?;
+        }
+        let gone: Vec<LogicalPath> = self
+            .local
+            .mirrored
+            .keys()
+            .filter(|p| !live.contains_key(*p))
+            .cloned()
+            .collect();
+        for path in gone {
+            let key = self.mirror_key(&path);
+            self.s3.delete_object(&key, None)?;
+            self.local.mirrored.remove(&path);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Write what the operation log recorded since the last flush as one segment.
+    pub(super) fn flush_log(&mut self) -> Result<()> {
+        let Some(segment) = self.log.as_ref().and_then(|l| l.drain_segment()) else {
+            return Ok(());
+        };
+        self.log_seq += 1;
+        let key = self.key(&format!(
+            "logs/{}/{}/{:08}.jsonl",
+            self.client, self.session, self.log_seq
+        ));
+        self.put_body(&key, segment.as_bytes(), "application/x-ndjson")
+    }
+}
+
+fn seq_of(key: &str) -> Option<u64> {
+    let name = key.rsplit('/').next()?.strip_suffix(".json")?;
+    (name.len() == 16 && name.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| name.parse().ok())
+        .flatten()
+}
+
+#[cfg(test)]
+#[path = "maintenance_test.rs"]
+mod tests;

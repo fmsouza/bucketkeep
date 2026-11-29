@@ -26,3 +26,13 @@ pub use replica::{Choice, Entry, PutOptions, Replica, ReplicaOptions, SyncReport
 #[cfg(not(target_arch = "wasm32"))]
 pub use state::FileStateStore;
 pub use state::{MemoryStateStore, StateStore};
+pub mod envelope;
+pub mod lease;
+pub mod maintenance;
+pub mod oplog;
+pub mod snapshot;
+
+pub use envelope::EncryptionKey;
+pub use lease::Lease;
+pub use maintenance::{CompactOptions, CompactReport, GcReport};
+pub use snapshot::{Retention, Snapshot};
