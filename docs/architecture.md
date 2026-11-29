@@ -39,3 +39,21 @@ to its own journal; folding every journal gives each path's heads; more than one
 conflict settled by the policy. Snapshots capture the fold plus every client's journal cursor so
 old journal entries can be deleted, and garbage collection removes chunks no snapshot, journal
 entry or local state references once they are older than a grace period.
+
+## Change reporting
+
+A pull folds revisions through `Replica::fold`, which notes, the first time a batch touches a path,
+what that path showed (its winning non-deleted head). When the batch ends (after conflict
+settlement, so copies and merges are part of it) only the touched paths are compared with what
+they show now: the work is proportional to the changed paths. A path that shows the same
+thing as before is dropped; a rename's delete is folded into the destination's `Moved`; the
+rest is sorted by (hlc, client, rev, path), so every replica lists the same changes the same way.
+Settlement writes reach the tracker through `apply_resolution`, the one place that stages them.
+
+The result goes two places: `SyncReport::changes` and the feed in the local state
+(`sync/changes.rs`). The feed is local rather than derived from the journals because compaction
+prunes journals, a journal cannot say what a path showed before, and local edits and settling
+writes are not in a remote journal in the form the app saw them. It is saved in the same blob as
+the revisions and cursors, so it is exactly as durable as the folded state. It keeps the newest
+`change_feed_limit` entries; `Cursor` is `<feed id>.<entry number>`, where the feed id changes
+when the state is recreated, so a cursor from lost state is refused instead of silently skipping.

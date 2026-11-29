@@ -1187,3 +1187,6 @@ fn probes_conditional_writes_again_when_state_moves_to_another_bucket() {
     // Assert
     assert!(puts(&moved).iter().any(|p| p.contains("/probe/")));
 }
+
+#[path = "replica_changes_test.rs"]
+mod changes;
