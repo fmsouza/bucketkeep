@@ -130,6 +130,7 @@ All under an optional `prefix` (namespace inside the bucket), then `.bucketkeep/
                                              each client writes only its own keys)
 .bucketkeep/snapshots/<hlc>-<client>.json    folded state + every client's cursor (immutable)
 .bucketkeep/leases/<name>.json               advisory leases (conditional writes when available)
+.bucketkeep/imports/<id>.json                 once-only marker of a history import (see below)
 .bucketkeep/logs/<client>/<session>/<seq>.jsonl  optional operation log segments
 ```
 
@@ -161,6 +162,16 @@ so a bucket reader cannot confirm a known file's presence.
 A commit (journal entry) groups records written together. Parents = the heads the writer had
 seen for that path. A path's **heads** are its revisions no other revision names as parent.
 One head: clean. Several: **conflict**.
+
+**Imported history.** `Replica::import` writes revisions that keep their original `client` and
+`hlc`, in commits of the importer's own journal marked `"imported":true`; only a marked commit may
+hold revisions of other clients. An imported revision's number is derived from its client, clock,
+path and content (always at least 2^52, so it never meets a replica's own counter), so the same
+entry always names the same revision and re-importing it is a no-op. Parents are the path's older
+heads. Clocks are capped at the server time when the import started plus 24 h. The marker
+`imports/<id>.json` (sealed when encrypted) is `in_progress` with an owner and a lease expiry, then
+`done`; it is created with `If-None-Match` where the store has it, taken over with `If-Match` when
+its lease lapsed, and never touched by compaction or GC.
 
 ### Conflict resolution
 

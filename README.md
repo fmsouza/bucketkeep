@@ -128,6 +128,27 @@ let resp = s3.raw(RawRequest { /* any S3 operation */ })?;
 | Hybrid logical clock | Orders revisions across machines. Revisions are stamped with the server's clock once a response has shown it, so a wrong local clock cannot win last-writer-wins; a commit more than a day ahead of the server is not followed. |
 | Blobs | Content over 4 KiB is split by content-defined chunking and stored once per chunk. |
 
+### Importing existing history
+
+`Replica::import(id, entries)` brings an older system's history in with its original clocks and
+clients, so `history()` shows who changed what and when and last-writer-wins follows the old
+order. `entries` is an iterator of `ImportEntry { path, content, original_client, hlc_ms,
+mtime_ms, meta }` (`ImportEntry::file`, `dir`, `symlink`, `tombstone`), read one at a time and
+written as few commits as possible. Feed each path's entries oldest first for a clean chain.
+
+```rust
+let entries = old_log.map(|e| ImportEntry::file(&e.path, e.data, ClientId::new(&e.device).unwrap(), e.ms));
+let report = replica.import("legacy-2026", entries)?;
+// report.outcome: Imported, AlreadyDone (another device did it), or InProgress { owner, expires_ms }
+```
+
+The `id` is yours and the same on every device. The first replica to call it takes the marker
+`.bucketkeep/imports/<id>.json` and does the work; the others get `AlreadyDone` without their
+iterator being read (call `sync` to receive the history) or `InProgress` while it runs, and
+retry. A crashed import's marker lapses after ten minutes and the next caller takes over,
+skipping the entries already there. Clocks more than a day past the server's time are capped, and
+the importing replica's own clock moves past the largest imported one.
+
 ### Many small files
 
 Each `put` saves the local state. For a batch, stage everything and save once:
@@ -283,6 +304,7 @@ writes where the store supports them), so only one replica does maintenance at a
   leases/<name>.json                maintenance leases
   staged/<client>.json              chunks uploaded but not yet pushed (kept by gc)
   clients/<client>.json             name, platform, app version, last seen (optional)
+  imports/<id>.json                 once-only marker of a history import (optional)
   logs/<client>/<session>/<n>.jsonl operation log (optional)
 ```
 
@@ -359,6 +381,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `replica.open` | `config`, `options?`, `state_b64?` → `{handle}` |
 | `replica.put` / `put_dir` / `put_symlink` | `handle, path, data_b64 / target, mtime_ms?, mode?, meta?` → `{rev}` |
 | `replica.put_many` | `handle, entries: [{path, data_b64, mtime_ms?, mode?, meta?}]` → `{revs}`: one save for all |
+| `replica.import` / `import_status` | `handle, id, entries: [{path, kind?: file\|dir\|symlink\|tombstone, data_b64? / target?, client, hlc_ms, mtime_ms?, meta?}]` → `{outcome: imported\|already_done\|in_progress, owner?, expires_ms?, imported, skipped, commits}` / `handle, id` → `{state: not_started\|in_progress\|done, …}` |
 | `replica.get` | `handle, path` or `handle, rev` → `{data_b64}` |
 | `replica.stat` / `list` / `history` | `handle, path / prefix` |
 | `replica.delete` / `rename` / `restore` | `handle, path / from, to / path, rev` |

@@ -68,6 +68,15 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let owned = self.begin_batch();
         let out = f(&mut Batch { replica: self });
         self.end_batch(owned, Origin::Local);
+        let flushed = self.flush_batch();
+        match out {
+            Ok(v) => flushed.map(|()| v),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stop deferring saves: write the staged marker if a staged revision needs it, then save.
+    pub(super) fn flush_batch(&mut self) -> Result<()> {
         let done = self.batch.take().unwrap_or_default();
         let marked = if done.chunks_dirty {
             self.write_staged_marker(&[])
@@ -76,11 +85,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         };
         // Save even when the marker failed: the staged revisions must not be lost with it.
         let saved = self.save();
-        let flushed = marked.and(saved);
-        match out {
-            Ok(v) => flushed.map(|()| v),
-            Err(e) => Err(e),
-        }
+        marked.and(saved)
     }
 
     /// Write many files and save the local state once. Returns each revision's id, in order.
