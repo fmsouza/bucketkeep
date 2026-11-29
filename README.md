@@ -8,7 +8,7 @@ kept inside the bucket.
 
 - **Maintained building blocks.** Cryptography from RustCrypto (`sha2`, `hmac`, `hkdf`,
   `pbkdf2`, `md-5`, `chacha20poly1305`), signing from `aws-sigv4`, JSON from `serde_json`, XML
-  from `quick-xml` and HTTPS from `ureq` with `rustls`. Every external crate is on a reviewed
+  from `quick-xml` and HTTPS from `ureq` with `rustls` (behind the default `std-transport` feature). Every external crate is on a reviewed
   list that lanekeep and `cargo deny` enforce.
 - **A Rust library and a WebAssembly module.** The `.wasm` speaks JSON over linear memory, so
   Go, Python, Kotlin, Swift, JavaScript or anything else with a WASM runtime can use it.
@@ -25,7 +25,15 @@ kept inside the bucket.
 
 ```toml
 [dependencies]
-bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.1.0" }
+bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.2.0" }
+```
+
+The default `std-transport` feature brings `StdTransport` (and with it `ureq` and `rustls`). An
+app that supplies its own `Transport` can leave all of that out:
+
+```toml
+[dependencies]
+bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.2.0", default-features = false }
 ```
 
 Every [release](https://github.com/fmsouza/bucketkeep/releases) carries the crate
@@ -64,7 +72,7 @@ Two replicas with different client ids, on any machines, converge after each `sy
 
 ### HTTPS
 
-`StdTransport` speaks HTTP/1.1 and HTTPS through `ureq`, with TLS from `rustls` and the Mozilla
+`StdTransport` (feature `std-transport`, on by default) speaks HTTP/1.1 and HTTPS through `ureq`, with TLS from `rustls` and the Mozilla
 root certificates. Whatever the transport, the client refuses plain `http://` to non-loopback
 hosts unless `Config::with_insecure_http()` (WASM: `"insecure_http": true`) allows it.
 

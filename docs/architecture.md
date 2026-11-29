@@ -2,7 +2,7 @@
 
 bucketkeep is **sans-IO**: the core builds signed HTTP requests and parses responses; a
 `Transport` moves the bytes and a `Clock` tells the time. The same engine runs natively (with
-`StdTransport` over `ureq` and `rustls`, or the app's own HTTP client), against the in-memory `MemoryS3` in tests, and
+`StdTransport` over `ureq` and `rustls`, behind the default `std-transport` feature, or the app's own HTTP client), against the in-memory `MemoryS3` in tests, and
 inside WebAssembly where the host provides both.
 
 ```
@@ -15,7 +15,7 @@ inside WebAssembly where the host provides both.
 | Layer | Modules | Notes |
 |---|---|---|
 | Primitives | `crypto`, `encoding`, `json`, `xml`, `time`, `rand` | Thin wrappers over RustCrypto, `serde_json` and `quick-xml`; `encoding`, `time` and `rand` are in-tree. |
-| HTTP | `http` | Request/response model, URL, header map, `Transport` trait, native HTTP/1.1 and HTTPS client over `ureq`. |
+| HTTP | `http` | Request/response model, URL, header map, `Transport` trait, native HTTP/1.1 and HTTPS client over `ureq` (feature `std-transport`, default-on; `--no-default-features` leaves only the sans-IO core and `Transport`). |
 | S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction; raw escape hatch. |
 | Sync | `sync` | Revisions and per-client journals, HLC ordering, fold into heads, conflict policies, replica, snapshots and compaction, GC, leases, operation log, envelope encryption, three-way reconcile. |
 | Local trees | `fs` | Native only: scan, apply, `sync_tree`. |
