@@ -1089,8 +1089,8 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             if seq <= cursor {
                 continue;
             }
-            if seq != cursor + 1 {
-                report.gaps.push((c.clone(), cursor + 1));
+            if seq != cursor.saturating_add(1) {
+                report.gaps.push((c.clone(), cursor.saturating_add(1)));
                 break;
             }
             let Some(body) = self.read_journal(&key)? else {
@@ -1107,7 +1107,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                         )));
                     }
                     self.local.outbox = None;
-                    self.local.next_seq = seq + 1;
+                    self.local.next_seq = seq.saturating_add(1);
                     cursor = seq;
                     continue;
                 }
@@ -1126,10 +1126,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             };
             self.observe(&commit, report);
             if own {
-                self.local.next_seq = self.local.next_seq.max(seq + 1);
+                self.local.next_seq = self.local.next_seq.max(seq.saturating_add(1));
                 for r in &commit.revisions {
                     if let Ok((_, _, n)) = r.rev.parts() {
-                        self.local.next_rev = self.local.next_rev.max(n + 1);
+                        self.local.next_rev = self.local.next_rev.max(n.saturating_add(1));
                     }
                 }
             }
@@ -1178,7 +1178,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             if r.client == self.client
                 && let Ok((_, _, n)) = r.rev.parts()
             {
-                self.local.next_rev = self.local.next_rev.max(n + 1);
+                self.local.next_rev = self.local.next_rev.max(n.saturating_add(1));
             }
             self.state.insert(r.clone());
         }
@@ -1186,7 +1186,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             let cur = self.local.cursors.entry(c.clone()).or_insert(0);
             *cur = (*cur).max(seq);
             if *c == self.client {
-                self.local.next_seq = self.local.next_seq.max(seq + 1);
+                self.local.next_seq = self.local.next_seq.max(seq.saturating_add(1));
             }
         }
     }
@@ -1295,7 +1295,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
         }
         self.local.outbox = None;
-        self.local.next_seq = ob.seq + 1;
+        self.local.next_seq = ob.seq.saturating_add(1);
         self.local.cursors.insert(self.client.clone(), ob.seq);
         self.save()
     }

@@ -69,7 +69,10 @@ impl RevId {
         Ok((
             Hlc::decode(hlc)?,
             ClientId::new(client).map_err(|_| bad())?,
-            n.parse().map_err(|_| bad())?,
+            n.parse()
+                .ok()
+                .filter(|n| *n <= super::MAX_SEQ)
+                .ok_or_else(bad)?,
         ))
     }
 
@@ -99,6 +102,22 @@ mod tests {
             assert!(ClientId::new(b).is_err(), "{b:?}");
         }
         assert_eq!(ClientId::new("phone_1-A").unwrap().as_str(), "phone_1-A");
+    }
+
+    #[test]
+    fn rejects_revision_id_when_counter_exceeds_sixteen_digits() {
+        // Arrange
+        let hlc = Hlc {
+            physical_ms: 1_700_000_000_000,
+            logical: 0,
+        }
+        .encode();
+        // Act
+        let too_big = RevId::parse(&format!("{hlc}-c-18446744073709551615"));
+        let largest = RevId::parse(&format!("{hlc}-c-9999999999999999"));
+        // Assert
+        assert!(too_big.is_err());
+        assert!(largest.is_ok());
     }
 
     #[test]

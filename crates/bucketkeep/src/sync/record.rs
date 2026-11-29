@@ -10,6 +10,9 @@ use super::{ClientId, Hlc, LogicalPath, RevId};
 pub const MAX_REVISIONS_PER_COMMIT: usize = 10_000;
 /// Version of the journal record format.
 pub const RECORD_FORMAT: u64 = 1;
+/// The largest journal sequence or revision counter accepted from the bucket (journal keys hold
+/// 16 digits), so arithmetic on values read from the bucket cannot overflow.
+pub const MAX_SEQ: u64 = 9_999_999_999_999_999;
 
 /// What a revision says about its path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -119,7 +119,12 @@ impl Snapshot {
             .and_then(Value::as_object)
             .ok_or_else(|| bad("cursors"))?
         {
-            cursors.insert(ClientId::new(c)?, s.as_u64().ok_or_else(|| bad("cursor"))?);
+            cursors.insert(
+                ClientId::new(c)?,
+                s.as_u64()
+                    .filter(|n| *n <= super::MAX_SEQ)
+                    .ok_or_else(|| bad("cursor"))?,
+            );
         }
         let revisions = v
             .get("revisions")
@@ -169,6 +174,23 @@ mod tests {
         // Assert
         assert_eq!(back, snap);
         assert_eq!(back.revisions.len(), 2);
+    }
+
+    #[test]
+    fn rejects_snapshot_when_a_cursor_exceeds_sixteen_digits() {
+        // Arrange
+        let hlc = Hlc {
+            physical_ms: 5,
+            logical: 0,
+        }
+        .encode();
+        let text = format!(
+            r#"{{"v":1,"client":"x","hlc":"{hlc}","cursors":{{"x":18446744073709551615}},"revisions":[]}}"#
+        );
+        // Act
+        let parsed = Snapshot::from_json(&text);
+        // Assert
+        assert!(parsed.is_err());
     }
 
     #[test]

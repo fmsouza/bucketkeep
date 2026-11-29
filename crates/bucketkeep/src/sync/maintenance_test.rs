@@ -510,3 +510,32 @@ fn refuses_gc_when_a_staged_marker_is_unreadable() {
         "{result:?}"
     );
 }
+
+#[test]
+fn reports_gap_when_a_snapshot_cursor_is_hostile() {
+    // Arrange
+    let net = net();
+    let hlc = crate::sync::Hlc {
+        physical_ms: T0,
+        logical: 0,
+    }
+    .encode();
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/journal/x/0000000000000002.json",
+        format!(r#"{{"v":1,"client":"x","seq":2,"hlc":"{hlc}","revisions":[]}}"#).into_bytes(),
+    );
+    net.server.insert(
+        "bkt",
+        ".bucketkeep/snapshots/zzzz.json",
+        format!(
+            r#"{{"v":1,"client":"x","hlc":"{hlc}","cursors":{{"x":5,"victim":18446744073709551615}},"revisions":[]}}"#
+        )
+        .into_bytes(),
+    );
+    let mut victim = open_with(&net, "victim", small());
+    // Act
+    let report = victim.pull().unwrap();
+    // Assert
+    assert_eq!(report.gaps.len(), 1, "{report:?}");
+}

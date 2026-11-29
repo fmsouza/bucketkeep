@@ -10,7 +10,7 @@ pub use chunker::ChunkParams;
 pub use hlc::{Hlc, MAX_FUTURE_MS, MAX_LOGICAL};
 pub use ids::{ClientId, RevId};
 pub use path::{LogicalPath, MAX_PATH_BYTES, RESERVED_ROOT};
-pub use record::{Commit, Kind, MAX_REVISIONS_PER_COMMIT, RECORD_FORMAT, Revision};
+pub use record::{Commit, Kind, MAX_REVISIONS_PER_COMMIT, MAX_SEQ, RECORD_FORMAT, Revision};
 pub mod conflict;
 pub mod fold;
 #[cfg(test)]
