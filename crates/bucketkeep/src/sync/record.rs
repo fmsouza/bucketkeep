@@ -323,6 +323,9 @@ impl Commit {
         if revisions.iter().any(|r| r.client != client) {
             return Err(bad("a revision belongs to another client"));
         }
+        if revisions.iter().any(|r| r.hlc > hlc) {
+            return Err(bad("the commit clock is behind one of its revisions"));
+        }
         Ok(Self {
             client,
             seq,
@@ -381,11 +384,12 @@ mod tests {
         c.size = 2_000_000;
         c.chunks = vec!["ab".repeat(32), "cd".repeat(32)];
         c.content_hash = Some("ef".repeat(32));
+        let last = rev(5, Kind::Dir);
         let commit = Commit {
             client: ClientId::new("c1").unwrap(),
             seq: 42,
-            hlc: c.hlc,
-            revisions: vec![a, b, c, rev(4, Kind::Tombstone), rev(5, Kind::Dir)],
+            hlc: last.hlc,
+            revisions: vec![a, b, c, rev(4, Kind::Tombstone), last],
         };
         // Act
         let text = commit.to_json();
@@ -404,6 +408,25 @@ mod tests {
             client: ClientId::new("c1").unwrap(),
             seq: 1,
             hlc: r.hlc,
+            revisions: vec![r],
+        };
+        // Act
+        let out = Commit::from_json(&commit.to_json());
+        // Assert
+        assert!(out.is_err());
+    }
+
+    #[test]
+    fn rejects_commit_when_its_clock_is_behind_a_revision() {
+        // Arrange
+        let r = rev(5, Kind::Tombstone);
+        let commit = Commit {
+            client: ClientId::new("c1").unwrap(),
+            seq: 1,
+            hlc: Hlc {
+                physical_ms: r.hlc.physical_ms - 1,
+                logical: 0,
+            },
             revisions: vec![r],
         };
         // Act
