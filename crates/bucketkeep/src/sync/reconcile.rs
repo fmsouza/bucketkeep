@@ -5,16 +5,70 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::crypto::sha256;
+use crate::crypto::{HmacSha256, Sha256, sha256};
 use crate::encoding::hex;
 use crate::json::{self, Value};
 use crate::{Error, Result};
 
 use super::{Entry, Kind, LogicalPath, RevId};
 
-/// Hex SHA-256 of local content, the hash [`LocalEntry::content_hash`] carries.
+/// Hex SHA-256 of content: the content id of an unencrypted replica.
 pub fn hash_hex(data: &[u8]) -> String {
     hex::encode(&sha256(data))
+}
+
+/// Names content the way a replica does, so local and remote hashes compare: hex SHA-256, or a
+/// keyed hash when the replica is encrypted (get one from `Replica::content_hasher`).
+#[derive(Clone)]
+pub struct ContentHasher(Hasher);
+
+#[derive(Clone)]
+enum Hasher {
+    Plain(Sha256),
+    Keyed(HmacSha256),
+}
+
+impl ContentHasher {
+    /// The hasher of an unencrypted replica (hex SHA-256, as [`hash_hex`]).
+    pub fn plain() -> Self {
+        Self(Hasher::Plain(Sha256::new()))
+    }
+
+    pub(crate) fn keyed(h: HmacSha256) -> Self {
+        Self(Hasher::Keyed(h))
+    }
+
+    /// Feed content.
+    pub fn update(&mut self, data: &[u8]) {
+        match &mut self.0 {
+            Hasher::Plain(h) => h.update(data),
+            Hasher::Keyed(h) => h.update(data),
+        }
+    }
+
+    /// The hex content id of everything fed so far.
+    pub fn finish(self) -> String {
+        match self.0 {
+            Hasher::Plain(h) => hex::encode(&h.finalize()),
+            Hasher::Keyed(h) => hex::encode(&h.finalize()),
+        }
+    }
+
+    /// The content id of `data`.
+    pub fn hash(&self, data: &[u8]) -> String {
+        let mut h = self.clone();
+        h.update(data);
+        h.finish()
+    }
+}
+
+impl std::fmt::Debug for ContentHasher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keyed = matches!(self.0, Hasher::Keyed(_));
+        f.debug_struct("ContentHasher")
+            .field("keyed", &keyed)
+            .finish()
+    }
 }
 
 /// One path in the local tree.
@@ -30,7 +84,7 @@ pub struct LocalEntry {
     pub mtime_ms: u64,
     /// Unix permission bits.
     pub mode: Option<u32>,
-    /// Hex SHA-256 of the content (files).
+    /// The replica's content id of the content (files), from its [`ContentHasher`].
     pub content_hash: Option<String>,
     /// Link target (symlinks).
     pub target: Option<String>,
@@ -255,8 +309,8 @@ fn same(l: &LocalEntry, r: &Entry) -> bool {
 /// e.g. `Replica::list("")`) given the `base` both last agreed on.
 ///
 /// An edit always beats a delete; content written on both sides becomes a conflict copy, so
-/// nothing is lost. Hashes compare equal only for unencrypted replicas; with encryption, the
-/// same edit made on both sides becomes a conflict copy instead of settling.
+/// nothing is lost. Local hashes must come from the replica's [`ContentHasher`] so identical
+/// content settles, encrypted or not.
 pub fn plan(local: &[LocalEntry], base: &BaseIndex, remote: &[Entry]) -> SyncPlan {
     let locals: BTreeMap<&LogicalPath, &LocalEntry> = local.iter().map(|e| (&e.path, e)).collect();
     let remotes: BTreeMap<&LogicalPath, &Entry> = remote.iter().map(|e| (&e.path, e)).collect();

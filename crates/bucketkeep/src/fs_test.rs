@@ -46,6 +46,26 @@ fn replica(net: &Net, id: &str) -> Replica<MemoryS3, MemoryStateStore> {
     .unwrap()
 }
 
+fn encrypted(net: &Net, id: &str) -> Replica<MemoryS3, MemoryStateStore> {
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "sk"),
+    )
+    .unwrap();
+    let opts = ReplicaOptions {
+        encryption: Some(crate::sync::EncryptionKey::from_bytes([3u8; 32])),
+        ..ReplicaOptions::default()
+    };
+    Replica::open(
+        S3Client::with_clock(config, net.server.clone(), net.clock.clone()),
+        opts,
+        MemoryStateStore::new(),
+    )
+    .unwrap()
+}
+
 fn write(root: &Path, rel: &str, data: &[u8]) {
     let p = root.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -54,7 +74,10 @@ fn write(root: &Path, rel: &str, data: &[u8]) {
 
 fn files(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
-    for e in scan(root, &BaseIndex::default()).unwrap().entries {
+    for e in scan(root, &BaseIndex::default(), &ContentHasher::plain())
+        .unwrap()
+        .entries
+    {
         if e.kind == crate::sync::Kind::File {
             out.push((
                 e.path.to_string(),
@@ -72,7 +95,7 @@ fn scans_files_and_dirs_when_tree_is_nested() {
     write(&root, "a.txt", b"aa");
     write(&root, "d/e/f.bin", b"fff");
     // Act
-    let s = scan(&root, &BaseIndex::default()).unwrap();
+    let s = scan(&root, &BaseIndex::default(), &ContentHasher::plain()).unwrap();
     // Assert
     let got: Vec<(&str, crate::sync::Kind, u64)> = s
         .entries
@@ -103,7 +126,7 @@ fn skips_reserved_and_temporary_names_when_scanning() {
     write(&root, "d/.bk-tmp-123", b"partial");
     write(&root, "keep.txt", b"k");
     // Act
-    let s = scan(&root, &BaseIndex::default()).unwrap();
+    let s = scan(&root, &BaseIndex::default(), &ContentHasher::plain()).unwrap();
     // Assert
     let got: Vec<&str> = s.entries.iter().map(|e| e.path.as_str()).collect();
     assert_eq!(got, ["d", "keep.txt"]);
@@ -114,7 +137,7 @@ fn reuses_base_hash_when_size_and_mtime_are_unchanged() {
     // Arrange
     let root = tree("reuse");
     write(&root, "a.txt", b"aa");
-    let first = scan(&root, &BaseIndex::default())
+    let first = scan(&root, &BaseIndex::default(), &ContentHasher::plain())
         .unwrap()
         .entries
         .remove(0);
@@ -126,7 +149,10 @@ fn reuses_base_hash_when_size_and_mtime_are_unchanged() {
     remembered.content_hash = Some("remembered".into());
     base.insert(remembered);
     // Act
-    let again = scan(&root, &base).unwrap().entries.remove(0);
+    let again = scan(&root, &base, &ContentHasher::plain())
+        .unwrap()
+        .entries
+        .remove(0);
     // Assert
     assert_eq!(again.content_hash.as_deref(), Some("remembered"));
 }
@@ -231,7 +257,7 @@ fn refuses_download_when_parent_is_a_symlink_out_of_the_tree() {
     let mut b = replica(&net, "b");
     b.sync().unwrap();
     let mut base = BaseIndex::default();
-    let s = scan(&two, &base).unwrap();
+    let s = scan(&two, &base, &b.content_hasher()).unwrap();
     let plan = crate::sync::reconcile::plan(&s.entries, &base, &b.list(""));
     let downloads_only = crate::sync::SyncPlan {
         downloads: plan.downloads,
@@ -348,7 +374,10 @@ fn leaves_local_file_alone_when_a_new_download_would_replace_it() {
     let mut b = replica(&net, "b");
     b.sync().unwrap();
     let mut base = BaseIndex::default();
-    let plan = b.reconcile(&scan(&two, &base).unwrap().entries, &base);
+    let plan = b.reconcile(
+        &scan(&two, &base, &b.content_hasher()).unwrap().entries,
+        &base,
+    );
     write(&two, "n.txt", b"local, written after the scan");
     // Act
     let report = apply(&two, &plan, &mut b, &mut base).unwrap();
@@ -397,4 +426,24 @@ fn keeps_existing_file_when_a_conflict_copy_name_is_taken() {
     );
     assert!(all.iter().any(|(_, d)| d == b"local edit"), "{all:?}");
     assert_eq!(fs::read(two.join("f.txt")).unwrap(), b"remote edit");
+}
+
+#[test]
+fn settles_identical_files_when_seeding_an_encrypted_tree() {
+    // Arrange
+    let net = net();
+    let (one, two) = (tree("seed-enc-1"), tree("seed-enc-2"));
+    write(&one, "f.txt", b"same");
+    write(&two, "f.txt", b"same");
+    let mut a = encrypted(&net, "a");
+    sync_tree(&one, &mut a, &mut BaseIndex::default()).unwrap();
+    let mut b = encrypted(&net, "b");
+    let mut base = BaseIndex::default();
+    // Act
+    let first = sync_tree(&two, &mut b, &mut base).unwrap();
+    let second = sync_tree(&two, &mut b, &mut base).unwrap();
+    // Assert
+    assert!(first.conflict_copies.is_empty(), "{first:?}");
+    assert!(second.is_noop(), "{second:?}");
+    assert_eq!(files(&two), [("f.txt".to_string(), b"same".to_vec())]);
 }

@@ -11,13 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::crypto::Sha256;
-use crate::encoding::hex;
 use crate::http::Transport;
-use crate::sync::reconcile::hash_hex;
 use crate::sync::{
-    BaseEntry, BaseIndex, Entry, Hlc, Kind, LocalEntry, LogicalPath, PutOptions, RESERVED_ROOT,
-    Replica, StateStore, SyncPlan,
+    BaseEntry, BaseIndex, ContentHasher, Entry, Hlc, Kind, LocalEntry, LogicalPath, PutOptions,
+    RESERVED_ROOT, Replica, StateStore, SyncPlan,
 };
 use crate::{Error, Result};
 
@@ -86,14 +83,14 @@ fn mode_of(_meta: &Metadata) -> Option<u32> {
     None
 }
 
-fn hash_file(path: &Path) -> Result<String> {
+fn hash_file(path: &Path, hasher: &ContentHasher) -> Result<String> {
     let mut f = File::open(path).map_err(|e| io("open", &e))?;
-    let mut h = Sha256::new();
+    let mut h = hasher.clone();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = f.read(&mut buf).map_err(|e| io("read", &e))?;
         if n == 0 {
-            return Ok(hex::encode(&h.finalize()));
+            return Ok(h.finish());
         }
         h.update(&buf[..n]);
     }
@@ -105,6 +102,7 @@ fn entry_of(
     full: &Path,
     meta: &Metadata,
     known_hash: Option<String>,
+    hasher: &ContentHasher,
 ) -> Result<Option<LocalEntry>> {
     let ft = meta.file_type();
     let (kind, size, content_hash, target) = if ft.is_symlink() {
@@ -118,7 +116,7 @@ fn entry_of(
     } else if ft.is_file() {
         let hash = match known_hash {
             Some(h) => h,
-            None => hash_file(full)?,
+            None => hash_file(full, hasher)?,
         };
         (Kind::File, meta.len(), Some(hash), None)
     } else {
@@ -139,8 +137,9 @@ fn entry_of(
     }))
 }
 
-/// Scan `root`. A file's hash is reused from `base` when its size and mtime are unchanged.
-pub fn scan(root: &Path, base: &BaseIndex) -> Result<Scan> {
+/// Scan `root`, hashing files with `hasher` (the replica's `content_hasher()`). A file's hash
+/// is reused from `base` when its size and mtime are unchanged.
+pub fn scan(root: &Path, base: &BaseIndex, hasher: &ContentHasher) -> Result<Scan> {
     let mut out = Scan::default();
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -171,7 +170,7 @@ pub fn scan(root: &Path, base: &BaseIndex) -> Result<Scan> {
                         && b.mtime_ms == mtime_ms(&meta)
                 })
                 .and_then(|b| b.content_hash.clone());
-            if let Some(e) = entry_of(path, &full, &meta, known)? {
+            if let Some(e) = entry_of(path, &full, &meta, known, hasher)? {
                 if e.kind == Kind::Dir {
                     stack.push((full, format!("{rel_path}/")));
                 }
@@ -330,7 +329,8 @@ impl<T: Transport, S: StateStore> Applier<'_, T, S> {
         hash: Option<String>,
     ) -> Result<()> {
         let meta = fs::symlink_metadata(full).map_err(|e| io("stat", &e))?;
-        if let Some(e) = entry_of(path.clone(), full, &meta, hash)? {
+        let hasher = self.replica.content_hasher();
+        if let Some(e) = entry_of(path.clone(), full, &meta, hash, &hasher)? {
             self.base.insert(BaseEntry::of(&e, rev));
         }
         Ok(())
@@ -361,7 +361,7 @@ impl<T: Transport, S: StateStore> Applier<'_, T, S> {
             (self.replica.put_dir(path.as_str(), opts)?, None)
         } else if ft.is_file() {
             let data = fs::read(&full).map_err(|e| io("read", &e))?;
-            let hash = hash_hex(&data);
+            let hash = self.replica.content_hasher().hash(&data);
             (self.replica.put(path.as_str(), &data, opts)?, Some(hash))
         } else {
             return self.skip(path, "not a file, directory or symlink");
@@ -398,7 +398,7 @@ impl<T: Transport, S: StateStore> Applier<'_, T, S> {
                 let now = self.replica.s3().clock().now_ms();
                 write_atomic(&full, &data, e.mtime_ms, e.mode, now)
                     .map_err(|err| io("write", &err))?;
-                hash = Some(hash_hex(&data));
+                hash = Some(self.replica.content_hasher().hash(&data));
             }
             Kind::Dir => fs::create_dir_all(&full).map_err(|err| io("create directory", &err))?,
             Kind::Symlink => {
@@ -559,7 +559,7 @@ pub fn sync_tree<T: Transport, S: StateStore>(
     base: &mut BaseIndex,
 ) -> Result<ApplyReport> {
     replica.sync()?;
-    let scanned = scan(root, base)?;
+    let scanned = scan(root, base, &replica.content_hasher())?;
     let plan = replica.reconcile(&scanned.entries, base);
     let mut report = apply(root, &plan, replica, base)?;
     report.unscannable = scanned.skipped;

@@ -117,7 +117,7 @@ let resp = s3.raw(RawRequest { /* any S3 operation */ })?;
 | Revision | One version of one path: file, directory, symlink or tombstone (a delete). Never overwritten. |
 | Journal | Each client appends commits to its own sequence under `.bucketkeep/journal/<client>/`, so writers never contend. |
 | Heads | The revisions of a path nobody has superseded. More than one head is a conflict. |
-| Hybrid logical clock | Orders revisions across machines; a client more than a day ahead of the server's clock is not followed. |
+| Hybrid logical clock | Orders revisions across machines. Revisions are stamped with the server's clock once a response has shown it, so a wrong local clock cannot win last-writer-wins; a commit more than a day ahead of the server is not followed. |
 | Blobs | Content over 4 KiB is split by content-defined chunking and stored once per chunk. |
 
 ### Conflicts

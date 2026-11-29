@@ -1,7 +1,7 @@
 //! Optional encryption: ChaCha20-Poly1305 per object with nonces derived, not drawn (WASM has
 //! no randomness source), and keyed content ids so the bucket cannot confirm a known file.
 
-use crate::crypto::{chacha20poly1305, hkdf_sha256, hmac_sha256, pbkdf2_hmac_sha256};
+use crate::crypto::{HmacSha256, chacha20poly1305, hkdf_sha256, hmac_sha256, pbkdf2_hmac_sha256};
 use crate::encoding::hex;
 use crate::{Error, Result, Secret};
 
@@ -77,6 +77,11 @@ impl Keys {
     /// Keyed content id: hex HMAC-SHA256, so the bucket cannot be probed for known content.
     pub(crate) fn content_id(&self, data: &[u8]) -> String {
         hex::encode(&hmac_sha256(self.id.expose(), data))
+    }
+
+    /// A streaming form of [`Self::content_id`].
+    pub(crate) fn content_hasher(&self) -> HmacSha256 {
+        HmacSha256::new(self.id.expose())
     }
 
     fn nonce(&self, object_key: &str, write_id: &str) -> [u8; 12] {

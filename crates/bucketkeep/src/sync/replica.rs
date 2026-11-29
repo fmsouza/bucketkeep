@@ -461,6 +461,15 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
     }
 
     /// Content id: SHA-256, or a keyed hash when encrypted.
+    /// Hashes content the way this replica names it; [`crate::fs::scan`] and any other local
+    /// scanner must use it so local and remote hashes compare.
+    pub fn content_hasher(&self) -> super::ContentHasher {
+        match &self.keys {
+            Some(k) => super::ContentHasher::keyed(k.content_hasher()),
+            None => super::ContentHasher::plain(),
+        }
+    }
+
     pub(super) fn content_id(&self, data: &[u8]) -> String {
         match &self.keys {
             Some(k) => k.content_id(data),

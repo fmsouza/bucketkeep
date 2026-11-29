@@ -38,4 +38,4 @@ pub use maintenance::{CompactOptions, CompactReport, GcReport};
 pub use snapshot::{Retention, Snapshot};
 pub mod reconcile;
 
-pub use reconcile::{BaseEntry, BaseIndex, LocalEntry, PlanConflict, SyncPlan};
+pub use reconcile::{BaseEntry, BaseIndex, ContentHasher, LocalEntry, PlanConflict, SyncPlan};
