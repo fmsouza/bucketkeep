@@ -225,6 +225,9 @@ fn resolve(root: &Path, path: &LogicalPath) -> std::result::Result<PathBuf, Stri
         if !portable_segment(seg) {
             return Err("the name is not valid on this platform".into());
         }
+        if seg.starts_with(TEMP_PREFIX) {
+            return Err("the name is reserved for temporary files".into());
+        }
         cur.push(seg);
         if i + 1 < segs.len() {
             match fs::symlink_metadata(&cur) {

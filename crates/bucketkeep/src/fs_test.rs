@@ -478,3 +478,24 @@ fn rejects_name_when_windows_reserves_it() {
         assert!(windows_safe_segment(name), "{name:?}");
     }
 }
+
+#[test]
+fn leaves_remote_file_alone_when_its_name_is_a_temporary_name() {
+    // Arrange
+    let net = net();
+    let two = tree("temp-name");
+    let name = format!("{TEMP_PREFIX}keep.txt");
+    let mut a = replica(&net, "a");
+    a.put(&name, b"x", crate::sync::PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let mut b = replica(&net, "b");
+    let mut base = BaseIndex::default();
+    // Act
+    let first = sync_tree(&two, &mut b, &mut base).unwrap();
+    sync_tree(&two, &mut b, &mut base).unwrap();
+    // Assert
+    a.sync().unwrap();
+    assert!(a.stat(&name).is_some());
+    assert!(first.skipped.iter().any(|(p, _)| p.as_str() == name));
+}
