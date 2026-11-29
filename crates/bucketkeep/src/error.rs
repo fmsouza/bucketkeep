@@ -60,6 +60,8 @@ pub enum Error {
     Unsupported(String),
     /// A sync conflict left to the caller, or maintenance blocked by another replica.
     Conflict(String),
+    /// A local filesystem operation failed.
+    Io(String),
 }
 
 impl Error {
@@ -124,6 +126,7 @@ impl fmt::Display for Error {
             Self::State(why) => write!(f, "local state: {why}"),
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Conflict(why) => write!(f, "conflict: {why}"),
+            Self::Io(why) => write!(f, "local filesystem: {why}"),
         }
     }
 }

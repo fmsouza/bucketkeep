@@ -18,8 +18,8 @@
           { "call": "*Instant::now", "from": ["!crates/bucketkeep/src/time.rs", "!crates/bucketkeep/src/http/std_transport.rs"], "reason": "take time from a `Clock`" },
           { "call": "*TcpStream::*", "from": ["!crates/bucketkeep/src/http/std_transport.rs", "!crates/bucketkeep/tests/**"], "reason": "network I/O goes through a `Transport`" },
           { "call": "*TcpListener::*", "from": ["!crates/bucketkeep/src/http/std_transport.rs", "!crates/bucketkeep/tests/**"], "reason": "network I/O goes through a `Transport`" },
-          { "call": "std::fs::*", "from": ["!crates/bucketkeep/src/fs.rs", "!crates/bucketkeep/src/sync/state.rs", "!crates/bucketkeep/tests/**"], "reason": "filesystem access lives in `fs` and `FileStateStore`" },
-          { "call": "fs::*", "from": ["!crates/bucketkeep/src/fs.rs", "!crates/bucketkeep/src/sync/state.rs", "!crates/bucketkeep/tests/**"], "reason": "filesystem access lives in `fs` and `FileStateStore`" },
+          { "call": "std::fs::*", "from": ["!crates/bucketkeep/src/fs.rs", "!crates/bucketkeep/src/fs_test.rs", "!crates/bucketkeep/src/sync/state.rs", "!crates/bucketkeep/tests/**"], "reason": "filesystem access lives in `fs` and `FileStateStore`" },
+          { "call": "fs::*", "from": ["!crates/bucketkeep/src/fs.rs", "!crates/bucketkeep/src/fs_test.rs", "!crates/bucketkeep/src/sync/state.rs", "!crates/bucketkeep/tests/**"], "reason": "filesystem access lives in `fs` and `FileStateStore`" },
           { "call": "*env::var*", "from": ["!crates/bucketkeep/tests/**"], "reason": "configuration is passed in, never read from the environment" },
           { "call": "*process::*", "reason": "a library never spawns or exits processes" },
           { "call": "*thread::sleep", "from": ["!crates/bucketkeep/src/s3/retry.rs"], "reason": "sleep through the retry policy's `Sleeper`" }

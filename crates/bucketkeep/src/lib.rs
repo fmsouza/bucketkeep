@@ -7,6 +7,8 @@
 pub mod crypto;
 pub mod encoding;
 mod error;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod fs;
 pub mod http;
 pub mod json;
 pub(crate) mod rand;

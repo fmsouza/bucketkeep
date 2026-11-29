@@ -36,3 +36,6 @@ pub use envelope::EncryptionKey;
 pub use lease::Lease;
 pub use maintenance::{CompactOptions, CompactReport, GcReport};
 pub use snapshot::{Retention, Snapshot};
+pub mod reconcile;
+
+pub use reconcile::{BaseEntry, BaseIndex, LocalEntry, PlanConflict, SyncPlan};

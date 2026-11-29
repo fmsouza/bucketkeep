@@ -35,7 +35,7 @@ impl Kind {
         }
     }
 
-    fn parse(s: &str) -> Result<Self> {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
         Ok(match s {
             "file" => Self::File,
             "dir" => Self::Dir,

@@ -1294,6 +1294,16 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         self.local.pending.len() + usize::from(self.local.outbox.is_some())
     }
 
+    /// The plan that reconciles a scanned local tree with this replica's live entries, given
+    /// the `base` both last agreed on.
+    pub fn reconcile(
+        &self,
+        local: &[super::LocalEntry],
+        base: &super::BaseIndex,
+    ) -> super::SyncPlan {
+        super::reconcile::plan(local, base, &self.list(""))
+    }
+
     /// Whether `a` and `b` would show the same thing.
     pub fn same_content(a: &Revision, b: &Revision) -> bool {
         equivalent(a, b)
