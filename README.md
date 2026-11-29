@@ -172,7 +172,7 @@ writes where the store supports them), so only one replica does maintenance at a
 
 ```
 <prefix>/.bucketkeep/
-  format.json                       layout version, encryption marker
+  format.json                       layout version, namespace id, encryption marker
   journal/<client>/<seq>.json       commits, one sequence per client
   blobs/<aa>/<content id>           content chunks
   snapshots/<hlc>-<client>.json     folded state + journal cursors
@@ -180,6 +180,30 @@ writes where the store supports them), so only one replica does maintenance at a
   staged/<client>.json              chunks uploaded but not yet pushed (kept by gc)
   logs/<client>/<session>/<n>.jsonl operation log (optional)
 ```
+
+### Finding and moving namespaces
+
+`bucketkeep::sync::namespaces(&mut s3, "team/")` returns every prefix under the root that holds
+a `.bucketkeep/format.json` (`["team/a", "team/b"]`; `""` is the bucket root). It runs one
+delimiter listing per directory with pagination, searches up to 16 levels deep and does not
+look inside a namespace, so a namespace nested in another is not reported.
+
+Each namespace has a stable id in `format.json`, made when it is created (`Replica::namespace_id`).
+A namespace created before ids existed gets one the first time a replica opens it: `format.json`
+is rewritten with `If-Match` on the ETag just read, and a replica that loses the race adopts the
+winner's id. Local state remembers the id, which lets it follow a namespace that was copied to
+another prefix, bucket or endpoint: open it with the new `prefix` and the same state, and the
+replica continues from its cursors, staged revisions and folded state without re-uploading
+anything that already exists. Opening fails with `Error::NamespaceMismatch { expected, found }`
+when the bucket holds a different namespace (also at the same prefix), and with `Error::State`
+when the copy is behind the state (a journal the cursors point at is missing and no snapshot
+covers it). State saved before ids existed still opens at its own prefix and learns the id,
+but cannot be re-homed. If the credentials cannot write `format.json`, an old namespace still
+opens, without an id. A copy that is kept alongside the original shares its id; the engine
+cannot tell which one diverged, so move a namespace rather than forking it. When the endpoint
+or bucket differs from the one the state last ran against, conditional-write support is probed
+again. Encrypted namespaces cannot be moved by copying objects, because every
+sealed object is bound to its key.
 
 ## Syncing a folder
 
@@ -226,6 +250,7 @@ Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result":
 | `version` | none |
 | `s3.prepare` | `config`, `now_ms`, `request {method, key?, query, headers, body_b64?}`: returns the signed request, no host call |
 | `s3.parse` | `response {status, headers, body_b64}`, `error_in_body?`: maps S3 errors |
+| `namespaces` | `config`, `root_prefix?` → `{namespaces: [prefix, …]}` |
 | `replica.open` | `config`, `options?`, `state_b64?` → `{handle}` |
 | `replica.put` / `put_dir` / `put_symlink` | `handle, path, data_b64 / target, mtime_ms?, mode?, meta?` → `{rev}` |
 | `replica.get` | `handle, path` or `handle, rev` → `{data_b64}` |

@@ -258,6 +258,7 @@ fn error_value(e: &Error) -> Value {
         Error::Crypto(_) => "crypto",
         Error::ClientIdClash(_) => "client_id_clash",
         Error::State(_) => "state",
+        Error::NamespaceMismatch { .. } => "namespace_mismatch",
         Error::Unsupported(_) => "unsupported",
         Error::Conflict(_) => "conflict",
         Error::Io(_) => "io",
@@ -430,6 +431,19 @@ impl Api {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 check_response(resp, in_body).map(|r| response_value(&r))
+            }
+            "namespaces" => {
+                let config = config(args)?;
+                let root = args
+                    .get("root_prefix")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut s3 = S3Client::with_clock(config, self.host.transport(), self.host.clock());
+                let found = bucketkeep::sync::namespaces(&mut s3, root)?;
+                Ok(Value::object([(
+                    "namespaces",
+                    Value::Array(found.iter().map(|n| Value::from(n.as_str())).collect()),
+                )]))
             }
             "replica.open" => self.open(args),
             "replica.close" => {
