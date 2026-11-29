@@ -1,0 +1,29 @@
+name: nightly-state
+# GitHub turns scheduled workflows off in a public repository after 60 days without activity, and
+# the nightly release would stop silently. The first push to main after such a spell turns it
+# back on.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-state:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: The nightly release is enabled
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          state=$(gh workflow view nightly.yml --json state --jq .state)
+          if [ "$state" = disabled_inactivity ]; then
+            gh workflow enable nightly.yml
+            echo "::warning::nightly.yml had been disabled for inactivity; enabled it again"
+          fi

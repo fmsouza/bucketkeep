@@ -1,0 +1,163 @@
+name: ci
+# Everything `just check` runs, on every push to main and every pull request. The `ci` job at the
+# end is the single required check, and the nightly release only ships a commit whose push run
+# of this workflow succeeded.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo clippy -p bucketkeep-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace --all-features --locked
+
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p bucketkeep --target wasm32-unknown-unknown --locked
+      - run: cargo build -p bucketkeep-wasm --target wasm32-unknown-unknown --profile wasm --locked
+      - run: node crates/bucketkeep-wasm/tests-js/run.mjs target/wasm32-unknown-unknown/wasm/bucketkeep_wasm.wasm
+
+  # The client and the engine against real S3-compatible servers (MinIO no longer publishes
+  # images). Images are pinned by digest.
+  s3-compat:
+    name: s3-compat (${{ matrix.server.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        server:
+          - name: versitygw
+            image: versity/versitygw@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5 # v1.11.0
+            port: 7070
+            env: -e ROOT_ACCESS_KEY=bkadmin -e ROOT_SECRET_KEY=bksecret123
+            args: posix /tmp
+          - name: rustfs
+            image: rustfs/rustfs@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+            port: 9000
+            env: -e RUSTFS_ACCESS_KEY=bkadmin -e RUSTFS_SECRET_KEY=bksecret123
+            args: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start the server
+        env:
+          IMAGE: ${{ matrix.server.image }}
+          PORT: ${{ matrix.server.port }}
+          SERVER_ENV: ${{ matrix.server.env }}
+          SERVER_ARGS: ${{ matrix.server.args }}
+        run: |
+          # shellcheck disable=SC2086 # the env and args are word lists
+          docker run -d --name s3 -p "127.0.0.1:$PORT:$PORT" $SERVER_ENV "$IMAGE" $SERVER_ARGS
+          for _ in $(seq 1 60); do
+            curl -s -o /dev/null "http://127.0.0.1:$PORT/" && exit 0
+            sleep 1
+          done
+          docker logs s3
+          exit 1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p bucketkeep --test s3_compat --locked -- --test-threads=1
+        env:
+          BUCKETKEEP_S3_ENDPOINT: http://127.0.0.1:${{ matrix.server.port }}
+          BUCKETKEEP_S3_ACCESS_KEY: bkadmin
+          BUCKETKEEP_S3_SECRET_KEY: bksecret123
+      - if: failure()
+        run: docker logs s3 | tail -100
+
+  lanekeep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: lanekeep-cli@0.14.0
+      - run: lanekeep check --format agent
+      - run: ./lanekeep/selftest.sh
+
+  hygiene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: typos-cli@1.52.2,cargo-deny@0.22.2
+      - run: typos
+      - run: cargo deny check
+
+  ci:
+    if: always()
+    needs: [lint, test, wasm, s3-compat, lanekeep, hygiene]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for r in $RESULTS; do
+            [ "$r" = success ] || { echo "a required job ended with: $r"; exit 1; }
+          done
