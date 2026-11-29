@@ -259,7 +259,7 @@ fn refuses_symlink_when_target_climbs_out_of_the_tree() {
     let mut a = replica(&net, "a");
     a.put_symlink("l", "../../etc", crate::sync::PutOptions::default())
         .unwrap();
-    a.put_symlink("ok", "sub/../x", crate::sync::PutOptions::default())
+    a.put_symlink("d/ok", "../x", crate::sync::PutOptions::default())
         .unwrap();
     a.sync().unwrap();
     let mut b = replica(&net, "b");
@@ -267,10 +267,27 @@ fn refuses_symlink_when_target_climbs_out_of_the_tree() {
     let report = sync_tree(&two, &mut b, &mut BaseIndex::default()).unwrap();
     // Assert
     assert!(fs::symlink_metadata(two.join("l")).is_err());
-    assert_eq!(
-        fs::read_link(two.join("ok")).unwrap(),
-        Path::new("sub/../x")
-    );
+    assert_eq!(fs::read_link(two.join("d/ok")).unwrap(), Path::new("../x"));
+    assert!(report.skipped.iter().any(|(p, _)| p.as_str() == "l"));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlink_when_target_climbs_back_through_another_link() {
+    // Arrange
+    let net = net();
+    let two = tree("link-chain");
+    let mut a = replica(&net, "a");
+    a.put_symlink("x/up", "..", crate::sync::PutOptions::default())
+        .unwrap();
+    a.put_symlink("l", "x/up/../outside", crate::sync::PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    let mut b = replica(&net, "b");
+    // Act
+    let report = sync_tree(&two, &mut b, &mut BaseIndex::default()).unwrap();
+    // Assert
+    assert!(fs::symlink_metadata(two.join("l")).is_err());
     assert!(report.skipped.iter().any(|(p, _)| p.as_str() == "l"));
 }
 

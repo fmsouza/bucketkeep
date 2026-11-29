@@ -216,21 +216,25 @@ fn resolve(root: &Path, path: &LogicalPath) -> std::result::Result<PathBuf, Stri
     Ok(cur)
 }
 
-/// Whether a link at `path` pointing at `target` stays inside the tree (lexically).
+/// Whether a link at `path` pointing at `target` stays inside the tree. `..` may only lead the
+/// target: after a name, it could climb back out through a link that name resolves to, so every
+/// link created here resolves inside the tree, and so does any chain of them.
 fn link_stays_inside(path: &LogicalPath, target: &str) -> bool {
     if target.is_empty() || target.starts_with('/') || target.contains('\\') || target.contains(':')
     {
         return false;
     }
     let mut depth = path.segments().count().saturating_sub(1);
+    let mut descended = false;
     for seg in target.split('/') {
         match seg {
             "" | "." => {}
+            ".." if descended => return false,
             ".." => match depth.checked_sub(1) {
                 Some(d) => depth = d,
                 None => return false,
             },
-            _ => depth += 1,
+            _ => descended = true,
         }
     }
     true
