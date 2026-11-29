@@ -91,7 +91,7 @@ fn synced_pair(count: u64) -> (Net, Rep, Rep, usize) {
     (net, a, b, first)
 }
 
-type Rep = Replica<MemoryS3, MemoryStateStore>;
+type Rep = Replica<Server, MemoryStateStore>;
 
 fn assert_one_edit_reported(count: u64) {
     // Arrange

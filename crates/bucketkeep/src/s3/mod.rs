@@ -12,10 +12,6 @@ mod multipart;
 mod object;
 mod retry;
 
-#[cfg(test)]
-#[path = "test_support_test.rs"]
-mod test_support;
-
 pub use bucket::{BucketInfo, VersioningStatus};
 pub use client::{Observer, OpEvent, RawRequest, S3Client, check_response};
 pub(crate) use config::valid_client_id;

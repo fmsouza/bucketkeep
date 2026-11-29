@@ -1,4 +1,5 @@
 use super::*;
+use crate::adapter::Fault;
 use crate::http::{HttpRequest, HttpResponse, Method, Transport, Url};
 use crate::sigv4::{PayloadHash, SigningParams, sign};
 use crate::time::FixedClock;

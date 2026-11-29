@@ -688,5 +688,5 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 }
 
 #[cfg(test)]
-#[path = "import_test.rs"]
+#[path = "import_suites_test.rs"]
 mod tests;

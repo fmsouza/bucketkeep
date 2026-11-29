@@ -122,5 +122,5 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 }
 
 #[cfg(test)]
-#[path = "clients_test.rs"]
+#[path = "clients_suites_test.rs"]
 mod tests;

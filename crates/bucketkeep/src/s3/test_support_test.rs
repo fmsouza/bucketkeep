@@ -2,15 +2,15 @@
 
 use std::sync::Arc;
 
-use super::{Config, Credentials, NoSleep, S3Client};
-use crate::testing::MemoryS3;
+use super::Server;
+use crate::s3::{Config, Credentials, NoSleep, S3Client};
 use crate::time::FixedClock;
 
 pub(crate) const T0: u64 = 1_700_000_000_000;
 
-pub(crate) fn client() -> (S3Client<MemoryS3>, MemoryS3, Arc<FixedClock>) {
+pub(crate) fn client() -> (S3Client<Server>, Server, Arc<FixedClock>) {
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     let config = Config::new(

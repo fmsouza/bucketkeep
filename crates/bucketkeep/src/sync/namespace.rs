@@ -93,5 +93,5 @@ fn has_format<T: Transport>(s3: &mut S3Client<T>, marker: &str) -> Result<bool> 
 }
 
 #[cfg(test)]
-#[path = "namespace_test.rs"]
+#[path = "namespace_suites_test.rs"]
 mod tests;

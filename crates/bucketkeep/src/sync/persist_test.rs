@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::*;
 use crate::s3::{Config, Credentials, S3Client};
 use crate::sync::{PutOptions, Replica, ReplicaOptions, StateStore};
-use crate::testing::MemoryS3;
 use crate::time::{Clock, FixedClock, SystemClock};
 
 const T0: u64 = 1_764_400_000_000;
@@ -100,19 +99,19 @@ impl StateStore for CountingStore {
 }
 
 struct Net {
-    server: MemoryS3,
+    server: Server,
     clock: Arc<FixedClock>,
 }
 
 fn net() -> Net {
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     Net { server, clock }
 }
 
-fn open(net: &Net, id: &str, store: CountingStore) -> Replica<MemoryS3, CountingStore> {
+fn open(net: &Net, id: &str, store: CountingStore) -> Replica<Server, CountingStore> {
     let config = Config::new(
         id,
         "http://127.0.0.1:9000",
@@ -129,7 +128,7 @@ fn open_with(
     id: &str,
     opts: ReplicaOptions,
     store: CountingStore,
-) -> Replica<MemoryS3, CountingStore> {
+) -> Replica<Server, CountingStore> {
     let config = Config::new(
         id,
         "http://127.0.0.1:9000",

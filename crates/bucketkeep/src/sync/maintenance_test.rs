@@ -4,26 +4,25 @@ use super::*;
 use crate::http::Method;
 use crate::s3::{Config, Credentials, S3Client};
 use crate::sync::{EncryptionKey, MemoryStateStore, PutOptions, Replica, ReplicaOptions};
-use crate::testing::MemoryS3;
 use crate::time::FixedClock;
 
 const T0: u64 = 1_764_400_000_000;
 const HOUR: u64 = 3_600_000;
 
 struct Net {
-    server: MemoryS3,
+    server: Server,
     clock: Arc<FixedClock>,
 }
 
 fn net() -> Net {
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "super-secret-key");
     server.create_bucket("bkt");
     Net { server, clock }
 }
 
-fn open_with(net: &Net, id: &str, opts: ReplicaOptions) -> Replica<MemoryS3, MemoryStateStore> {
+fn open_with(net: &Net, id: &str, opts: ReplicaOptions) -> Replica<Server, MemoryStateStore> {
     let config = Config::new(
         id,
         "http://127.0.0.1:9000",
@@ -43,7 +42,7 @@ fn try_open(
     net: &Net,
     id: &str,
     opts: ReplicaOptions,
-) -> crate::Result<Replica<MemoryS3, MemoryStateStore>> {
+) -> crate::Result<Replica<Server, MemoryStateStore>> {
     let config = Config::new(
         id,
         "http://127.0.0.1:9000",
@@ -673,7 +672,7 @@ fn takes_lease_when_ttl_is_the_largest_value() {
 /// once a slow compaction's lease expired.
 #[derive(Debug)]
 struct Thief {
-    server: MemoryS3,
+    server: Server,
     done: bool,
 }
 

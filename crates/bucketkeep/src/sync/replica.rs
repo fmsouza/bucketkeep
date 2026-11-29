@@ -1848,7 +1848,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
 }
 
 #[cfg(test)]
-#[path = "replica_test.rs"]
+#[path = "replica_suites_test.rs"]
 mod tests;
 
 impl<T: Transport, S: StateStore> Drop for Replica<T, S> {

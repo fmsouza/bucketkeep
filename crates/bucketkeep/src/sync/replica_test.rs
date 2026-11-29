@@ -4,7 +4,7 @@ use super::*;
 use crate::http::Method;
 use crate::s3::{Config, Credentials, S3Client};
 use crate::sync::{ChunkParams, MemoryStateStore, Policy};
-use crate::testing::{Fault, MemoryS3};
+use crate::testing::Fault;
 use crate::time::FixedClock;
 
 const T0: u64 = 1_764_400_000_000;
@@ -12,19 +12,19 @@ const DAY: u64 = 86_400_000;
 const HOUR: u64 = 3_600_000;
 
 struct Net {
-    server: MemoryS3,
+    server: Server,
     clock: Arc<FixedClock>,
 }
 
 fn net() -> Net {
     let clock = Arc::new(FixedClock::new(T0));
-    let server = MemoryS3::new(clock.clone());
+    let server = Server::new(clock.clone());
     server.add_credentials("ak", "sk");
     server.create_bucket("bkt");
     Net { server, clock }
 }
 
-fn s3(net: &Net, id: &str, clock: Arc<FixedClock>) -> S3Client<MemoryS3> {
+fn s3(net: &Net, id: &str, clock: Arc<FixedClock>) -> S3Client<Server> {
     let config = Config::new(
         id,
         "http://127.0.0.1:9000",
@@ -40,11 +40,11 @@ fn open_with(
     id: &str,
     opts: ReplicaOptions,
     store: MemoryStateStore,
-) -> Replica<MemoryS3, MemoryStateStore> {
+) -> Replica<Server, MemoryStateStore> {
     Replica::open(s3(net, id, net.clock.clone()), opts, store).unwrap()
 }
 
-fn open(net: &Net, id: &str) -> Replica<MemoryS3, MemoryStateStore> {
+fn open(net: &Net, id: &str) -> Replica<Server, MemoryStateStore> {
     open_with(net, id, ReplicaOptions::default(), MemoryStateStore::new())
 }
 
@@ -94,8 +94,8 @@ fn concurrent_edits(
     a_opts: ReplicaOptions,
     b_opts: ReplicaOptions,
 ) -> (
-    Replica<MemoryS3, MemoryStateStore>,
-    Replica<MemoryS3, MemoryStateStore>,
+    Replica<Server, MemoryStateStore>,
+    Replica<Server, MemoryStateStore>,
 ) {
     let mut a = open_with(net, "a", a_opts, MemoryStateStore::new());
     let mut b = open_with(net, "b", b_opts, MemoryStateStore::new());
@@ -406,7 +406,7 @@ fn three_commits(net: &Net, opts: ReplicaOptions) {
     }
 }
 
-fn paths(r: &Replica<MemoryS3, MemoryStateStore>) -> Vec<String> {
+fn paths(r: &Replica<Server, MemoryStateStore>) -> Vec<String> {
     r.list("").into_iter().map(|e| e.path.to_string()).collect()
 }
 
@@ -1188,5 +1188,6 @@ fn probes_conditional_writes_again_when_state_moves_to_another_bucket() {
     assert!(puts(&moved).iter().any(|p| p.contains("/probe/")));
 }
 
+#[allow(clippy::duplicate_mod, reason = "one suite, run against each server")]
 #[path = "replica_changes_test.rs"]
 mod changes;

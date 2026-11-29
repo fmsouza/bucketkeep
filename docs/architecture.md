@@ -2,7 +2,7 @@
 
 bucketkeep is **sans-IO**: the core builds signed HTTP requests and parses responses; a
 `Transport` moves the bytes and a `Clock` tells the time. The same engine runs natively (with
-`StdTransport` over `ureq` and `rustls`, behind the default `std-transport` feature, or the app's own HTTP client), against the in-memory `MemoryS3` in tests, and
+`StdTransport` over `ureq` and `rustls`, behind the default `std-transport` feature, or the app's own HTTP client), against the in-memory `MemoryS3` in tests, against a plain folder through `S3Adapter<DirBackend>`, and
 inside WebAssembly where the host provides both.
 
 ```
@@ -19,7 +19,31 @@ inside WebAssembly where the host provides both.
 | S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction (`TransportKind` says which transport failures retry); raw escape hatch. |
 | Sync | `sync` | Revisions and per-client journals, HLC ordering, fold into heads, conflict policies, replica, snapshots and compaction, GC, leases, shared client metadata, operation log, envelope encryption, three-way reconcile. |
 | Local trees | `fs` | Native only: scan, apply, `sync_tree`. |
+| S3 adapter | `adapter` | `S3Adapter<B: ObjectBackend>`: a `Transport` that answers S3 requests from storage that is not an S3 server (`DirBackend`: a folder; `MemBackend` behind `testing::MemoryS3`). |
 | WASM | `bucketkeep-wasm` | JSON ops (`api.rs`) behind a four-function ABI (`abi.rs`). |
+
+## S3 adapter
+
+Not a second storage engine: bucketkeep still speaks only S3, and `Replica` still talks to an
+`S3Client`. `adapter::S3Adapter` is a `Transport` that parses each request the client builds and
+answers it as S3 would (ListObjectsV2 and V1 listings with prefixes, delimiters and continuation
+tokens, `If-None-Match: *` and `If-Match`, multipart uploads, range reads, `Content-MD5`, batch
+deletes, S3 error documents), keeping the objects in an `ObjectBackend`. A backend only stores:
+`get`, `head`, `put_atomic`, `put_if_absent`, `put_if_match`, `delete`, an ordered
+`list(prefix, start_after, limit)` and staging for multipart parts; versions, tags and bucket
+configuration are optional and answer `501`. Signatures are verified only when asked
+(`set_verify_signatures`), against the credentials given to the adapter.
+
+`DirBackend` maps `<bucket>/<key>` to `<root>/<bucket>/<key>`, so a folder can be copied to a
+real bucket with `rclone` or `mc mirror` and keep working. Every write goes to a `.bk-tmp-*` file
+beside its target and is renamed into place, so a crash leaves the old object or the new one and
+a stray temporary file nobody lists. `put_if_absent` publishes the finished file with a hard
+link (one winner among racing writers, no lock); `If-Match`, deletes and the fallback for
+filesystems without hard links take an advisory lock on `<root>/.bk-lock`. Keys that could leave
+the bucket folder, or that cannot be file names, are refused with `400`. ETags are the MD5 of the
+content, computed on demand; content types, user metadata and tags are not kept. `MemoryS3` is
+`S3Adapter<MemBackend>`, so the in-memory tests and the folder run one protocol implementation,
+and the `Replica` and `S3Client` suites run against both (`*_suites_test.rs`).
 
 ## Dependencies
 
