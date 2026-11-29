@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 pub mod crypto;
+pub mod encoding;
 mod error;
+pub mod json;
 mod secret;
 
 pub use error::{Error, Result, ServiceError};
