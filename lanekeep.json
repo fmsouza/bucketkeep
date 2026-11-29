@@ -7,7 +7,7 @@
   "timeouts": { "global": 180000 },
   "suppressions": { "forbidFileScope": true, "unused": "error" },
   "rules": [
-    { "rule": "lanekeep/no-unwrap", "options": {} },
+    { "rule": "lanekeep/no-unwrap", "options": { "allow": ["**/*_test.rs"] } },
     { "rule": "lanekeep/no-glob-import", "options": { "allow": ["super::*"] } },
     { "rule": "lanekeep/no-assertionless-test", "options": {} },
     {

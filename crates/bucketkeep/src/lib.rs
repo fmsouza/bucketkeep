@@ -11,6 +11,8 @@ pub mod http;
 pub mod json;
 mod secret;
 pub mod sigv4;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod time;
 pub mod xml;
 
