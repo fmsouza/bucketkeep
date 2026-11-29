@@ -256,10 +256,19 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             for key in keys.into_iter().map(|o| o.key) {
                 let commit = self
                     .read_journal(&key)?
-                    .and_then(|body| Commit::from_json(&body).ok())
-                    .ok_or_else(|| {
-                        Error::Conflict(format!("{key} is unreadable; not collecting"))
-                    })?;
+                    .and_then(|body| Commit::from_json(&body).ok());
+                let Some(commit) = commit else {
+                    // An entry this replica stepped over was never applied, so nothing live uses
+                    // it; any other unreadable entry could still be referenced.
+                    if super::replica::seq_of(&key)
+                        .is_some_and(|seq| self.local.skipped.contains(&(c.clone(), seq)))
+                    {
+                        continue;
+                    }
+                    return Err(Error::Conflict(format!(
+                        "{key} is unreadable; not collecting"
+                    )));
+                };
                 chunks_of(commit.revisions.iter(), &mut live);
             }
         }

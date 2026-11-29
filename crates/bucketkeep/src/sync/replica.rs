@@ -45,6 +45,12 @@ pub struct ReplicaOptions {
     pub oplog: bool,
     /// Also keep every head as a plain object at its path (not with encryption).
     pub mirror: bool,
+    /// Step over a journal entry that is present but permanently unreadable (corrupt JSON, a
+    /// failed decryption, the wrong client or sequence number) instead of waiting on it forever.
+    /// The entry is recorded as skipped in the local state and reported once in
+    /// [`SyncReport::skipped`]; its commit is never applied. A *missing* entry is still waited
+    /// for. Off by default: skipping loses that commit's changes.
+    pub skip_damaged: bool,
 }
 
 impl Default for ReplicaOptions {
@@ -58,6 +64,7 @@ impl Default for ReplicaOptions {
             encryption: None,
             oplog: false,
             mirror: false,
+            skip_damaged: false,
         }
     }
 }
@@ -126,6 +133,20 @@ pub struct SyncReport {
     pub skewed: Vec<ClientId>,
     /// `(client, seq)` journal entries that were missing or unreadable (retried next pull).
     pub gaps: Vec<(ClientId, u64)>,
+    /// `(client, seq)` journal entries that were present but unreadable and were stepped over
+    /// (only with [`ReplicaOptions::skip_damaged`]). Each is reported once, by the pull that
+    /// skipped it.
+    pub skipped: Vec<(ClientId, u64)>,
+}
+
+/// What reading one journal entry found.
+enum Journal {
+    /// No such object.
+    Missing,
+    /// The object exists but cannot be opened or is not UTF-8.
+    Damaged,
+    /// The decrypted text.
+    Body(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +166,9 @@ pub(super) struct Local {
     pub(super) conditional: Option<bool>,
     adopted: bool,
     pub(super) mirrored: BTreeMap<LogicalPath, RevId>,
+    /// Journal entries stepped over because they were unreadable (see
+    /// [`ReplicaOptions::skip_damaged`]).
+    pub(super) skipped: BTreeSet<(ClientId, u64)>,
 }
 
 impl Default for Local {
@@ -159,6 +183,7 @@ impl Default for Local {
             conditional: None,
             adopted: false,
             mirrored: BTreeMap::new(),
+            skipped: BTreeSet::new(),
         }
     }
 }
@@ -249,6 +274,15 @@ impl Local {
                 ),
             ),
             (
+                "skipped",
+                Value::Array(
+                    self.skipped
+                        .iter()
+                        .map(|(c, s)| Value::Array(vec![Value::from(c.as_str()), Value::from(*s)]))
+                        .collect(),
+                ),
+            ),
+            (
                 "revisions",
                 Value::Array(state.revisions().map(Revision::to_value).collect()),
             ),
@@ -287,6 +321,18 @@ impl Local {
                 .ok_or_else(|| Error::State("bad cursor".into()))?;
             cursors.insert(ClientId::new(c)?, seq);
         }
+        let mut skipped = BTreeSet::new();
+        for e in v.get("skipped").and_then(Value::as_array).unwrap_or(&[]) {
+            let bad = || Error::State("bad skipped entry".into());
+            let pair = e.as_array().ok_or_else(bad)?;
+            let (Some(c), Some(s)) = (
+                pair.first().and_then(Value::as_str),
+                pair.get(1).and_then(Value::as_u64),
+            ) else {
+                return Err(bad());
+            };
+            skipped.insert((ClientId::new(c)?, s));
+        }
         let outbox = match v.get("outbox") {
             None | Some(Value::Null) => None,
             Some(o) => Some(Outbox {
@@ -319,6 +365,7 @@ impl Local {
                     Ok((LogicalPath::new(p)?, RevId::parse(rev)?))
                 })
                 .collect::<Result<_>>()?,
+            skipped,
         };
         Ok((local, state))
     }
@@ -342,7 +389,7 @@ fn format_doc(keys: Option<&Keys>, key: &str) -> Result<String> {
     Ok(Value::object(pairs).to_json())
 }
 
-fn seq_of(key: &str) -> Option<u64> {
+pub(super) fn seq_of(key: &str) -> Option<u64> {
     let name = key.rsplit('/').next()?.strip_suffix(".json")?;
     if name.len() == 16 && name.bytes().all(|b| b.is_ascii_digit()) {
         name.parse().ok()
@@ -1077,15 +1124,40 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    pub(super) fn read_journal(&mut self, key: &str) -> Result<Option<String>> {
+    fn fetch_journal(&mut self, key: &str) -> Result<Journal> {
         match self.s3.get_object(GetObject::new(key)) {
             Ok(o) => Ok(self
                 .open_body(key, o.body)
                 .ok()
-                .and_then(|b| String::from_utf8(b).ok())),
-            Err(Error::NotFound(_)) => Ok(None),
+                .and_then(|b| String::from_utf8(b).ok())
+                .map_or(Journal::Damaged, Journal::Body)),
+            Err(Error::NotFound(_)) => Ok(Journal::Missing),
             Err(e) => Err(e),
         }
+    }
+
+    /// The journal entry's text; `None` if it is missing or unreadable.
+    pub(super) fn read_journal(&mut self, key: &str) -> Result<Option<String>> {
+        Ok(match self.fetch_journal(key)? {
+            Journal::Body(b) => Some(b),
+            Journal::Missing | Journal::Damaged => None,
+        })
+    }
+
+    /// Record `(c, seq)` as damaged. Returns whether the pull may step over it (the option is on);
+    /// otherwise it is reported as a gap and retried.
+    fn give_up_on(&mut self, c: &ClientId, seq: u64, report: &mut SyncReport) -> bool {
+        if !self.opts.skip_damaged {
+            report.gaps.push((c.clone(), seq));
+            return false;
+        }
+        // Reported on every pass that steps over it; once the cursor is saved past it, never again.
+        self.local.skipped.insert((c.clone(), seq));
+        report.skipped.push((c.clone(), seq));
+        if *c == self.client {
+            self.local.next_seq = self.local.next_seq.max(seq.saturating_add(1));
+        }
+        true
     }
 
     fn pull_client(&mut self, c: &ClientId, report: &mut SyncReport) -> Result<()> {
@@ -1104,9 +1176,31 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 report.gaps.push((c.clone(), cursor.saturating_add(1)));
                 break;
             }
-            let Some(body) = self.read_journal(&key)? else {
-                report.gaps.push((c.clone(), seq));
-                break;
+            let body = match self.fetch_journal(&key)? {
+                Journal::Body(b) => b,
+                Journal::Missing => {
+                    report.gaps.push((c.clone(), seq));
+                    break;
+                }
+                Journal::Damaged => {
+                    // Our own unsent entry is rewritten by the outbox, never given up on.
+                    let ours_pending =
+                        own && self.local.outbox.as_ref().is_some_and(|o| o.seq == seq);
+                    if own && self.local.adopted && seq >= self.local.next_seq {
+                        return Err(Error::ClientIdClash(format!(
+                            "{key} was written by another machine"
+                        )));
+                    }
+                    if ours_pending {
+                        report.gaps.push((c.clone(), seq));
+                        break;
+                    }
+                    if self.give_up_on(c, seq, report) {
+                        cursor = seq;
+                        continue;
+                    }
+                    break;
+                }
             };
             if own {
                 if let Some(ob) = &self.local.outbox
@@ -1131,7 +1225,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             let commit = match Commit::from_json(&body) {
                 Ok(cm) if cm.client == *c && cm.seq == seq => cm,
                 _ => {
-                    report.gaps.push((c.clone(), seq));
+                    if self.give_up_on(c, seq, report) {
+                        cursor = seq;
+                        continue;
+                    }
                     break;
                 }
             };
