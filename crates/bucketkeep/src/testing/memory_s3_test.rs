@@ -36,7 +36,7 @@ fn send(
         service: "s3",
         time: crate::time::Timestamp::from_ms(1_700_000_000_000),
     };
-    sign(&mut req, &p, PayloadHash::Body);
+    sign(&mut req, &p, PayloadHash::Body).unwrap();
     s.send(&req).unwrap()
 }
 
@@ -595,7 +595,7 @@ fn routes_to_bucket_when_virtual_host_style_is_used() {
         service: "s3",
         time: crate::time::Timestamp::from_ms(1_700_000_000_000),
     };
-    sign(&mut req, &p, PayloadHash::Body);
+    sign(&mut req, &p, PayloadHash::Body).unwrap();
     // Act
     let r = s.send(&req).unwrap();
     // Assert
@@ -621,7 +621,7 @@ fn injects_fault_when_rule_matches_request() {
         service: "s3",
         time: crate::time::Timestamp::from_ms(1_700_000_000_000),
     };
-    sign(&mut req, &p, PayloadHash::Body);
+    sign(&mut req, &p, PayloadHash::Body).unwrap();
     let dropped = s.send(&req);
     // Assert
     assert_eq!(throttled.status, 503);

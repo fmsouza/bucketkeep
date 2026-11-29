@@ -329,7 +329,7 @@ impl<T: Transport> S3Client<T> {
         Timestamp::from_ms(adjusted)
     }
 
-    fn sign(&self, req: &mut HttpRequest) {
+    fn sign(&self, req: &mut HttpRequest) -> Result<()> {
         let creds = self.config.credentials();
         let params = SigningParams {
             access_key_id: &creds.access_key_id,
@@ -339,7 +339,7 @@ impl<T: Transport> S3Client<T> {
             service: "s3",
             time: self.signing_time(),
         };
-        sigv4::sign(req, &params, PayloadHash::Body);
+        sigv4::sign(req, &params, PayloadHash::Body)
     }
 
     /// Refuse plain HTTP to anything but loopback unless the config allows it: SigV4 signs but
@@ -362,7 +362,7 @@ impl<T: Transport> S3Client<T> {
     /// requests themselves).
     pub fn prepare(&self, mut req: HttpRequest) -> Result<HttpRequest> {
         self.check_cleartext(&req.url)?;
-        self.sign(&mut req);
+        self.sign(&mut req)?;
         Ok(req)
     }
 
@@ -395,7 +395,7 @@ impl<T: Transport> S3Client<T> {
         loop {
             attempt += 1;
             let mut req = call.req.clone();
-            self.sign(&mut req);
+            self.sign(&mut req)?;
             let started = self.clock.now_ms();
             let sent = self.transport.send(&req);
             let (status, bytes_in) = match &sent {

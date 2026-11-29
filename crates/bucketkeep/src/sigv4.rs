@@ -1,9 +1,20 @@
-//! AWS Signature Version 4 for S3: header signing, presigned URLs, and verification (used by
-//! the in-memory test server to prove every request bucketkeep sends would be accepted).
+//! AWS Signature Version 4 for S3, computed by `aws-sigv4`: header signing, presigned URLs, and
+//! verification (used by the in-memory test server to prove every request bucketkeep sends would
+//! be accepted).
 
-use crate::crypto::{ct_eq, hmac_sha256, sha256};
-use crate::encoding::{hex, percent};
-use crate::http::{HttpRequest, Url};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aws_credential_types::Credentials;
+use aws_sigv4::http_request::{
+    self as aws, PayloadChecksumKind, PercentEncodingMode, SignableBody, SignableRequest,
+    SignatureLocation, SigningSettings, UriPathNormalizationMode,
+};
+use aws_sigv4::sign::v4;
+use aws_smithy_runtime_api::client::identity::Identity;
+
+use crate::crypto::{ct_eq, sha256};
+use crate::encoding::hex;
+use crate::http::HttpRequest;
 use crate::time::{Timestamp, parse_iso8601};
 use crate::{Error, Result, Secret};
 
@@ -12,6 +23,16 @@ const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 pub const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 /// Longest validity S3 accepts for a presigned URL: seven days.
 pub const MAX_PRESIGN_SECS: u32 = 604_800;
+/// Query parameters `aws-sigv4` adds to a presigned URL.
+const PRESIGN_PARAMS: [&str; 7] = [
+    "X-Amz-Algorithm",
+    "X-Amz-Credential",
+    "X-Amz-Date",
+    "X-Amz-Expires",
+    "X-Amz-SignedHeaders",
+    "X-Amz-Security-Token",
+    "X-Amz-Signature",
+];
 
 /// Everything needed to sign one request.
 #[derive(Debug, Clone, Copy)]
@@ -41,163 +62,99 @@ pub enum PayloadHash {
     Precomputed(String),
 }
 
-fn canonical_uri(url: &Url) -> String {
-    percent::encode(&url.path, true)
+fn failed(e: impl std::fmt::Display) -> Error {
+    Error::invalid("sigv4 signing", e.to_string())
 }
 
-fn canonical_query(pairs: &[(String, String)], skip_signature: bool) -> String {
-    let mut encoded: Vec<(String, String)> = pairs
+fn lossy(secret: &Secret) -> String {
+    String::from_utf8_lossy(secret.expose()).into_owned()
+}
+
+fn identity(p: &SigningParams<'_>) -> Identity {
+    Credentials::new(
+        p.access_key_id,
+        lossy(p.secret_access_key),
+        p.session_token.map(lossy),
+        None,
+        "bucketkeep",
+    )
+    .into()
+}
+
+/// S3's rules: single percent-encoding of an already-encoded path, no path normalization.
+fn s3_settings(location: SignatureLocation) -> SigningSettings {
+    let mut settings = SigningSettings::default();
+    settings.percent_encoding_mode = PercentEncodingMode::Single;
+    settings.uri_path_normalization_mode = UriPathNormalizationMode::Disabled;
+    settings.signature_location = location;
+    settings
+}
+
+fn system_time(t: Timestamp) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(t.as_ms())
+}
+
+/// Request headers to sign: everything set on the request plus `host`, which the transport adds.
+fn signable_headers(req: &HttpRequest) -> Vec<(String, String)> {
+    let mut headers: Vec<(String, String)> = req
+        .headers
         .iter()
-        .filter(|(k, _)| !(skip_signature && k == "X-Amz-Signature"))
-        .map(|(k, v)| (percent::encode(k, false), percent::encode(v, false)))
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    encoded.sort();
-    encoded
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-fn canonical_value(v: &str) -> String {
-    v.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Lowercased, sorted `(name, value)` pairs for the named headers (all of them when `only` is
-/// `None`). Repeated headers are joined with commas, as SigV4 specifies.
-fn canonical_headers(req: &HttpRequest, only: Option<&[&str]>) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (k, v) in req.headers.iter() {
-        let name = k.to_ascii_lowercase();
-        if name == "authorization" || only.is_some_and(|o| !o.contains(&name.as_str())) {
-            continue;
-        }
-        let value = canonical_value(v);
-        match out.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, existing)) => {
-                existing.push(',');
-                existing.push_str(&value);
-            }
-            None => out.push((name, value)),
-        }
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        headers.push(("host".into(), req.url.host_header()));
     }
-    if !out.iter().any(|(n, _)| n == "host") && only.is_none_or(|o| o.contains(&"host")) {
-        out.push(("host".into(), req.url.host_header()));
-    }
-    out.sort();
-    out
-}
-
-fn canonical_request(
-    req: &HttpRequest,
-    query: &str,
-    headers: &[(String, String)],
-    payload: &str,
-) -> String {
-    let mut out = String::new();
-    out.push_str(req.method.as_str());
-    out.push('\n');
-    out.push_str(&canonical_uri(&req.url));
-    out.push('\n');
-    out.push_str(query);
-    out.push('\n');
-    for (k, v) in headers {
-        out.push_str(k);
-        out.push(':');
-        out.push_str(v);
-        out.push('\n');
-    }
-    out.push('\n');
-    out.push_str(&signed_names(headers));
-    out.push('\n');
-    out.push_str(payload);
-    out
-}
-
-fn signed_names(headers: &[(String, String)]) -> String {
     headers
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .collect::<Vec<_>>()
-        .join(";")
 }
 
-fn scope(date: &str, region: &str, service: &str) -> String {
-    format!("{date}/{region}/{service}/aws4_request")
-}
-
-fn signing_key(secret: &Secret, date: &str, region: &str, service: &str) -> [u8; 32] {
-    let mut k = Vec::with_capacity(4 + secret.expose().len());
-    k.extend_from_slice(b"AWS4");
-    k.extend_from_slice(secret.expose());
-    let k_date = hmac_sha256(&k, date.as_bytes());
-    k.fill(0);
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    hmac_sha256(&k_service, b"aws4_request")
-}
-
-fn signature(
-    secret: &Secret,
-    amz_date: &str,
-    scope_date: &str,
-    region: &str,
-    service: &str,
-    canonical: &str,
-) -> String {
-    let string_to_sign = format!(
-        "{ALGORITHM}\n{amz_date}\n{}\n{}",
-        scope(scope_date, region, service),
-        hex::encode(&sha256(canonical.as_bytes()))
-    );
-    let key = signing_key(secret, scope_date, region, service);
-    hex::encode(&hmac_sha256(&key, string_to_sign.as_bytes()))
+fn run(
+    req: &HttpRequest,
+    headers: &[(String, String)],
+    body: SignableBody<'_>,
+    p: &SigningParams<'_>,
+    settings: SigningSettings,
+) -> Result<(aws::SigningInstructions, String)> {
+    let identity = identity(p);
+    let params: aws::SigningParams<'_> = v4::SigningParams::builder()
+        .identity(&identity)
+        .region(p.region)
+        .name(p.service)
+        .time(system_time(p.time))
+        .settings(settings)
+        .build()
+        .map_err(failed)?
+        .into();
+    let signable = SignableRequest::new(
+        req.method.as_str(),
+        req.url.to_string(),
+        headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        body,
+    )
+    .map_err(failed)?;
+    let (instructions, signature) = aws::sign(signable, &params).map_err(failed)?.into_parts();
+    Ok((instructions, signature))
 }
 
 /// Sign `req` in place: sets `x-amz-date`, `x-amz-content-sha256`, `x-amz-security-token` (if
-/// any) and `Authorization`. Every header present on the request is signed, so a proxy that
+/// any) and `Authorization`. Every header present on the request is signed (except those
+/// `aws-sigv4` leaves out because proxies rewrite them, such as `user-agent`), so a proxy that
 /// alters one invalidates the signature.
-pub fn sign(req: &mut HttpRequest, p: &SigningParams<'_>, payload: PayloadHash) {
-    let amz_date = p.time.amz_date();
-    let payload_hash = match payload {
-        PayloadHash::Body => hex::encode(&sha256(&req.body)),
-        PayloadHash::Unsigned => UNSIGNED_PAYLOAD.to_string(),
-        PayloadHash::Precomputed(h) => h,
+pub fn sign(req: &mut HttpRequest, p: &SigningParams<'_>, payload: PayloadHash) -> Result<()> {
+    let body = match payload {
+        PayloadHash::Body => SignableBody::Bytes(&req.body),
+        PayloadHash::Unsigned => SignableBody::UnsignedPayload,
+        PayloadHash::Precomputed(h) => SignableBody::Precomputed(h),
     };
-    req.headers.set("x-amz-date", amz_date.clone());
-    req.headers
-        .set("x-amz-content-sha256", payload_hash.clone());
-    if let Some(token) = p.session_token {
-        req.headers.set(
-            "x-amz-security-token",
-            String::from_utf8_lossy(token.expose()).into_owned(),
-        );
+    let mut settings = s3_settings(SignatureLocation::Headers);
+    settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+    let headers = signable_headers(req);
+    let (instructions, _) = run(req, &headers, body, p, settings)?;
+    let (added, _) = instructions.into_parts();
+    for header in added {
+        req.headers.set(header.name(), header.value());
     }
-    let headers = canonical_headers(req, None);
-    let canonical = canonical_request(
-        req,
-        &canonical_query(&req.url.query, false),
-        &headers,
-        &payload_hash,
-    );
-    let date = p.time.date_stamp();
-    let sig = signature(
-        p.secret_access_key,
-        &amz_date,
-        &date,
-        p.region,
-        p.service,
-        &canonical,
-    );
-    req.headers.set(
-        "Authorization",
-        format!(
-            "{ALGORITHM} Credential={}/{},SignedHeaders={},Signature={sig}",
-            p.access_key_id,
-            scope(&date, p.region, p.service),
-            signed_names(&headers)
-        ),
-    );
+    Ok(())
 }
 
 /// A presigned URL for `req` valid for `expires_secs` (1..=604800). The URL carries the
@@ -209,45 +166,14 @@ pub fn presign(req: &HttpRequest, p: &SigningParams<'_>, expires_secs: u32) -> R
             "must be 1 to 604800 seconds",
         ));
     }
-    let amz_date = p.time.amz_date();
-    let date = p.time.date_stamp();
+    let mut settings = s3_settings(SignatureLocation::QueryParams);
+    settings.expires_in = Some(Duration::from_secs(u64::from(expires_secs)));
+    let headers = signable_headers(req);
+    let (instructions, _) = run(req, &headers, SignableBody::UnsignedPayload, p, settings)?;
     let mut url = req.url.clone();
-    let headers = canonical_headers(req, None);
-    url.query.push(("X-Amz-Algorithm".into(), ALGORITHM.into()));
-    url.query.push((
-        "X-Amz-Credential".into(),
-        format!("{}/{}", p.access_key_id, scope(&date, p.region, p.service)),
-    ));
-    url.query.push(("X-Amz-Date".into(), amz_date.clone()));
-    url.query
-        .push(("X-Amz-Expires".into(), expires_secs.to_string()));
-    if let Some(token) = p.session_token {
-        url.query.push((
-            "X-Amz-Security-Token".into(),
-            String::from_utf8_lossy(token.expose()).into_owned(),
-        ));
+    for (name, value) in instructions.params() {
+        url.query.push(((*name).to_string(), value.to_string()));
     }
-    url.query
-        .push(("X-Amz-SignedHeaders".into(), signed_names(&headers)));
-    let probe = HttpRequest {
-        url: url.clone(),
-        ..req.clone()
-    };
-    let canonical = canonical_request(
-        &probe,
-        &canonical_query(&url.query, false),
-        &headers,
-        UNSIGNED_PAYLOAD,
-    );
-    let sig = signature(
-        p.secret_access_key,
-        &amz_date,
-        &date,
-        p.region,
-        p.service,
-        &canonical,
-    );
-    url.query.push(("X-Amz-Signature".into(), sig));
     Ok(url.to_string())
 }
 
@@ -330,8 +256,9 @@ fn claimed_from_header(auth: &str, req: &HttpRequest) -> Result<Claimed> {
 }
 
 /// Check `req`'s signature (header or presigned form) against the secret `lookup` returns for its
-/// access key. Returns the access key on success. Used by the in-memory S3 server; production
-/// code never needs to verify.
+/// access key, by signing the request again with the claimed scope, time and signed headers.
+/// Returns the access key on success. Used by the in-memory S3 server; production code never
+/// needs to verify.
 pub fn verify(req: &HttpRequest, lookup: impl Fn(&str) -> Option<Secret>) -> Result<String> {
     let denied = |why: &str| Error::invalid("signature", why.to_string());
     let q = |name: &str| {
@@ -341,10 +268,11 @@ pub fn verify(req: &HttpRequest, lookup: impl Fn(&str) -> Option<Secret>) -> Res
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     };
-    let (claimed, query, payload) = if let Some(sig) = q("X-Amz-Signature") {
+    let presigned = q("X-Amz-Signature").is_some();
+    let claimed = if let Some(sig) = q("X-Amz-Signature") {
         let (access_key, scope_date, region, service) =
             parse_credential(q("X-Amz-Credential").ok_or_else(|| denied("no credential"))?)?;
-        let claimed = Claimed {
+        Claimed {
             access_key,
             scope_date,
             region,
@@ -358,52 +286,88 @@ pub fn verify(req: &HttpRequest, lookup: impl Fn(&str) -> Option<Secret>) -> Res
             amz_date: q("X-Amz-Date")
                 .ok_or_else(|| denied("no date"))?
                 .to_string(),
-        };
-        (
-            claimed,
-            canonical_query(&req.url.query, true),
-            UNSIGNED_PAYLOAD.to_string(),
-        )
+        }
     } else {
         let auth = req
             .headers
             .get("authorization")
             .ok_or_else(|| denied("no authorization"))?;
-        let claimed = claimed_from_header(auth, req)?;
-        let payload = req
-            .headers
-            .get("x-amz-content-sha256")
-            .ok_or_else(|| denied("no x-amz-content-sha256"))?
-            .to_string();
-        if payload != UNSIGNED_PAYLOAD
-            && !ct_eq(
-                payload.as_bytes(),
-                hex::encode(&sha256(&req.body)).as_bytes(),
-            )
-        {
-            return Err(denied("body does not match x-amz-content-sha256"));
-        }
-        (claimed, canonical_query(&req.url.query, false), payload)
+        claimed_from_header(auth, req)?
     };
     if !claimed.amz_date.starts_with(&claimed.scope_date) {
         return Err(denied("date outside the credential scope"));
     }
-    parse_amz_date(&claimed.amz_date)?;
+    let time = parse_amz_date(&claimed.amz_date)?;
     let secret = lookup(&claimed.access_key).ok_or_else(|| denied("unknown access key"))?;
-    let names: Vec<&str> = claimed.signed.iter().map(String::as_str).collect();
-    let headers = canonical_headers(req, Some(&names));
-    if headers.len() != names.len() {
-        return Err(denied("a signed header is missing"));
+    let token = if presigned {
+        q("X-Amz-Security-Token")
+    } else {
+        req.headers.get("x-amz-security-token")
     }
-    let canonical = canonical_request(req, &query, &headers, &payload);
-    let expected = signature(
-        &secret,
-        &claimed.amz_date,
-        &claimed.scope_date,
-        &claimed.region,
-        &claimed.service,
-        &canonical,
-    );
+    .map(Secret::from);
+    let params = SigningParams {
+        access_key_id: &claimed.access_key,
+        secret_access_key: &secret,
+        session_token: token.as_ref(),
+        region: &claimed.region,
+        service: &claimed.service,
+        time,
+    };
+
+    // aws-sigv4 adds these itself; everything else signed must be on the request.
+    let generated = ["x-amz-date", "x-amz-content-sha256", "x-amz-security-token"];
+    let all = signable_headers(req);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for name in &claimed.signed {
+        if generated.contains(&name.as_str()) {
+            continue;
+        }
+        let mut found = all.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        let Some(first) = found.next() else {
+            return Err(denied("a signed header is missing"));
+        };
+        headers.push(first.clone());
+        headers.extend(found.cloned());
+    }
+    let mut probe = req.clone();
+    let mut settings = if presigned {
+        probe
+            .url
+            .query
+            .retain(|(k, _)| !PRESIGN_PARAMS.contains(&k.as_str()));
+        let expires: u64 = q("X-Amz-Expires")
+            .and_then(|e| e.parse().ok())
+            .ok_or_else(|| denied("no expiry"))?;
+        let mut settings = s3_settings(SignatureLocation::QueryParams);
+        settings.expires_in = Some(Duration::from_secs(expires));
+        settings
+    } else {
+        let mut settings = s3_settings(SignatureLocation::Headers);
+        if claimed.signed.iter().any(|n| n == "x-amz-content-sha256") {
+            settings.payload_checksum_kind = PayloadChecksumKind::XAmzSha256;
+        }
+        settings
+    };
+    settings.excluded_headers = None;
+    let body = if presigned {
+        SignableBody::UnsignedPayload
+    } else {
+        let payload = req
+            .headers
+            .get("x-amz-content-sha256")
+            .ok_or_else(|| denied("no x-amz-content-sha256"))?;
+        if payload == UNSIGNED_PAYLOAD {
+            SignableBody::UnsignedPayload
+        } else if ct_eq(
+            payload.as_bytes(),
+            hex::encode(&sha256(&req.body)).as_bytes(),
+        ) {
+            SignableBody::Precomputed(payload.to_string())
+        } else {
+            return Err(denied("body does not match x-amz-content-sha256"));
+        }
+    };
+    let (_, expected) = run(&probe, &headers, body, &params, settings)?;
     if ct_eq(expected.as_bytes(), claimed.signature.as_bytes()) {
         Ok(claimed.access_key)
     } else {
@@ -451,7 +415,7 @@ mod tests {
         )
         .with_header("Range", "bytes=0-9");
         // Act
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         // Assert
         assert_eq!(
             signature(&r),
@@ -459,7 +423,7 @@ mod tests {
         );
         assert_eq!(
             r.headers.get("authorization").unwrap(),
-            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
         );
         assert_eq!(r.headers.get("x-amz-content-sha256"), Some(EMPTY_SHA));
     }
@@ -476,7 +440,7 @@ mod tests {
         .with_header("x-amz-storage-class", "REDUCED_REDUNDANCY")
         .with_body(b"Welcome to Amazon S3.".to_vec());
         // Act
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         // Assert
         assert_eq!(
             signature(&r),
@@ -493,7 +457,7 @@ mod tests {
             "https://examplebucket.s3.amazonaws.com/?lifecycle",
         );
         // Act
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         // Assert
         assert_eq!(
             signature(&r),
@@ -510,7 +474,7 @@ mod tests {
             "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J",
         );
         // Act
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         // Assert
         assert_eq!(
             signature(&r),
@@ -563,7 +527,7 @@ mod tests {
             "https://examplebucket.s3.amazonaws.com/test.txt",
         );
         // Act
-        sign(&mut r, &p, PayloadHash::Unsigned);
+        sign(&mut r, &p, PayloadHash::Unsigned).unwrap();
         // Assert
         assert_eq!(
             r.headers.get("x-amz-security-token"),
@@ -600,7 +564,7 @@ mod tests {
             "http://127.0.0.1:9000/bucket/ü dir/a+b~.txt?x-id=1",
         )
         .with_body(b"data".to_vec());
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         // Act
         let who = verify(&r, |ak| (ak == AK).then(|| Secret::from(SK)));
         // Assert
@@ -612,7 +576,7 @@ mod tests {
         // Arrange
         let secret = Secret::from(SK);
         let mut r = req(Method::Put, "http://127.0.0.1:9000/bucket/k").with_body(b"data".to_vec());
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         r.body = b"evil".to_vec();
         // Act
         let result = verify(&r, |_| Some(Secret::from(SK)));
@@ -625,7 +589,7 @@ mod tests {
         // Arrange
         let secret = Secret::from(SK);
         let mut r = req(Method::Get, "http://127.0.0.1:9000/bucket/k");
-        sign(&mut r, &params(&secret), PayloadHash::Body);
+        sign(&mut r, &params(&secret), PayloadHash::Body).unwrap();
         // Act
         let result = verify(&r, |_| Some(Secret::from("other")));
         // Assert
