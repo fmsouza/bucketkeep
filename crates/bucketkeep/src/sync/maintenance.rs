@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::http::Transport;
 use crate::json;
 use crate::s3::PutObject;
-use crate::{Error, Result};
+use crate::{Error, Result, TransportKind};
 
 use super::lease::Lease;
 use super::record::is_hash;
@@ -217,10 +217,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         let out = self.s3.delete_objects(&refs)?;
         if let Some(f) = out.errors.first() {
-            return Err(Error::Transport(format!(
-                "could not delete {}: {}",
-                f.key, f.code
-            )));
+            return Err(Error::transport(
+                TransportKind::Other,
+                format!("could not delete {}: {}", f.key, f.code),
+            ));
         }
         Ok(keys.len())
     }
@@ -256,10 +256,19 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             for key in keys.into_iter().map(|o| o.key) {
                 let commit = self
                     .read_journal(&key)?
-                    .and_then(|body| Commit::from_json(&body).ok())
-                    .ok_or_else(|| {
-                        Error::Conflict(format!("{key} is unreadable; not collecting"))
-                    })?;
+                    .and_then(|body| Commit::from_json(&body).ok());
+                let Some(commit) = commit else {
+                    // An entry this replica stepped over was never applied, so nothing live uses
+                    // it; any other unreadable entry could still be referenced.
+                    if super::replica::seq_of(&key)
+                        .is_some_and(|seq| self.local.skipped.contains(&(c.clone(), seq)))
+                    {
+                        continue;
+                    }
+                    return Err(Error::Conflict(format!(
+                        "{key} is unreadable; not collecting"
+                    )));
+                };
                 chunks_of(commit.revisions.iter(), &mut live);
             }
         }

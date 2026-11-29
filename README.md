@@ -93,6 +93,17 @@ impl Transport for MyClient {
 }
 ```
 
+### Transport errors
+
+A failed exchange is `Error::Transport { kind, detail }`. `kind` is a `TransportKind`
+(`NoNetwork`, `Lookup`, `Refused`, `TimedOut`, `Interrupted`, `Tls`, `TooLarge`, `Cancelled`,
+`Other`; the enum is `#[non_exhaustive]`), so an app can say "check your connection" or "fix the
+certificate" without parsing text. `Error::transport_kind()` reads it from any `Error`. The client
+retries every kind except `Tls`, `TooLarge` and `Cancelled`, which `is_retryable()` also excludes.
+A custom `Transport` builds its failures with `Error::transport(kind, detail)`; a WASM host may
+add `"kind": "timed_out"` (any name `TransportKind::as_str` gives) next to `"error"` in its
+answer, and error objects report it as `transport_kind`.
+
 ### Raw S3
 
 `S3Client` alone is a complete S3 client:
@@ -155,6 +166,7 @@ writes where the store supports them), so only one replica does maintenance at a
 | `encryption` | none | `EncryptionKey::from_bytes` or `from_passphrase`: journal, snapshots, blobs and logs are sealed with ChaCha20-Poly1305 and blob names are keyed hashes. The bucket then holds no paths, names or content in the clear. |
 | `oplog` | `false` | Write a JSON-lines log of every S3 call and engine operation under `.bucketkeep/logs/<client>/<session>/`. Never headers, credentials or content. |
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
+| `skip_damaged` | `false` | Step over a journal entry that is present but unreadable (corrupt, fails decryption, wrong client or sequence) instead of retrying it forever. It is recorded in the local state and listed once in `SyncReport::skipped`; that commit's changes are lost. Missing entries are still waited for. |
 
 ### Bucket layout
 
@@ -227,7 +239,7 @@ It imports two functions from module `bucketkeep_host`:
 
 | Import | Signature | Contract |
 |---|---|---|
-| `http_send` | `(ptr, len) -> u64` | Read `{method, url, headers, body_b64}`, perform the request, write `{status, headers, body_b64}` (or `{error}`) into a buffer from `bk_alloc`, return it packed. |
+| `http_send` | `(ptr, len) -> u64` | Read `{method, url, headers, body_b64}`, perform the request, write `{status, headers, body_b64}` (or `{error, kind?}`) into a buffer from `bk_alloc`, return it packed. |
 | `now_ms` | `() -> u64` | Milliseconds since the Unix epoch. |
 
 Requests are `{"op": "...", "args": {...}}`; answers are `{"ok": true, "result": ...}` or

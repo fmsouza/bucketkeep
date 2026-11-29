@@ -625,7 +625,7 @@ fn injects_fault_when_rule_matches_request() {
     let dropped = s.send(&req);
     // Assert
     assert_eq!(throttled.status, 503);
-    assert!(matches!(dropped, Err(crate::Error::Transport(_))));
+    assert!(matches!(dropped, Err(crate::Error::Transport { .. })));
     assert_eq!(
         send(&mut s, Method::Get, "/b/k", &[], b"").body,
         b"v2",

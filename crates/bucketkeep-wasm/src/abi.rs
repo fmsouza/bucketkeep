@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use bucketkeep::http::{HttpRequest, HttpResponse, Transport};
 use bucketkeep::time::Clock;
-use bucketkeep::{Error, Result};
+use bucketkeep::{Error, Result, TransportKind};
 
 use crate::api::{Api, Host, request_to_json, response_from_json};
 
@@ -53,7 +53,10 @@ impl Transport for HostTransport {
         // SAFETY: `json` outlives the call and the host only reads `len` bytes from `ptr`.
         let packed = unsafe { http_send(json.as_ptr(), json.len()) };
         if packed == 0 {
-            return Err(Error::Transport("the host returned no response".into()));
+            return Err(Error::transport(
+                TransportKind::Other,
+                "the host returned no response",
+            ));
         }
         response_from_json(&reclaim(packed))
     }

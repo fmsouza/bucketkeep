@@ -191,6 +191,44 @@ fn deletes_only_old_unreferenced_blobs_when_collecting_garbage() {
 }
 
 #[test]
+fn compacts_and_collects_when_a_damaged_entry_was_skipped() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    for (i, p) in ["one", "two", "three"].into_iter().enumerate() {
+        a.put(p, &[i as u8], PutOptions::default()).unwrap();
+        a.sync().unwrap();
+    }
+    net.server.corrupt(
+        "bkt",
+        ".bucketkeep/journal/a/0000000000000002.json",
+        b"{ not json".to_vec(),
+    );
+    let mut b = open_with(
+        &net,
+        "b",
+        ReplicaOptions {
+            skip_damaged: true,
+            ..small()
+        },
+    );
+    let synced = b.sync().unwrap();
+    let keep_all = CompactOptions {
+        retention: Retention {
+            keep_last: None,
+            keep_newer_than_ms: None,
+        },
+    };
+    // Act
+    let compacted = b.compact(&keep_all);
+    let collected = b.gc(24 * HOUR);
+    // Assert
+    assert_eq!(synced.skipped.len(), 1, "{synced:?}");
+    assert!(compacted.is_ok(), "{compacted:?}");
+    assert!(collected.is_ok(), "{collected:?}");
+}
+
+#[test]
 fn refuses_maintenance_when_another_replica_holds_the_lease() {
     // Arrange
     let net = net();

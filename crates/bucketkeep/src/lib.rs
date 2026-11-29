@@ -21,5 +21,5 @@ pub mod testing;
 pub mod time;
 pub mod xml;
 
-pub use error::{Error, Result, ServiceError};
+pub use error::{Error, Result, ServiceError, TransportKind};
 pub use secret::Secret;

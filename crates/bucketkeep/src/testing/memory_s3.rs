@@ -9,7 +9,7 @@ use crate::http::{Headers, HttpRequest, HttpResponse, Method, Transport};
 use crate::sigv4;
 use crate::time::{Clock, Timestamp};
 use crate::xml::{self, Element};
-use crate::{Error, Result, Secret};
+use crate::{Error, Result, Secret, TransportKind};
 
 /// What an injected fault does to the matching request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -444,7 +444,10 @@ impl Transport for MemoryS3 {
         });
         let mut response = match (verified, fault) {
             (_, Some(Fault::DropBeforeApply)) => {
-                return Err(Error::Transport("injected: connection reset".into()));
+                return Err(Error::transport(
+                    TransportKind::Interrupted,
+                    "injected: connection reset",
+                ));
             }
             (Err(e), _) => error(403, "SignatureDoesNotMatch", &e.to_string(), &req.url.path),
             (Ok(_), Some(Fault::Status(status, code))) => {
@@ -462,7 +465,10 @@ impl Transport for MemoryS3 {
             }
         };
         if fault == Some(Fault::DropAfterApply) {
-            return Err(Error::Transport("injected: response lost".into()));
+            return Err(Error::transport(
+                TransportKind::Interrupted,
+                "injected: response lost",
+            ));
         }
         st.counter += 1;
         response
