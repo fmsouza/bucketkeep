@@ -519,7 +519,7 @@ mod tests {
         // Act
         let out = c.put_object(PutObject::new("k", b"v".to_vec()));
         // Assert
-        assert!(matches!(out, Err(crate::Error::Transport(_))));
+        assert!(matches!(out, Err(crate::Error::Transport { .. })));
         assert_eq!(server.requests().len(), 4);
     }
 
@@ -708,6 +708,67 @@ mod tests {
                 body: Vec::new(),
             })
         }
+    }
+
+    struct FailsWith(crate::TransportKind, std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl crate::http::Transport for FailsWith {
+        fn send(
+            &mut self,
+            _req: &crate::http::HttpRequest,
+        ) -> crate::Result<crate::http::HttpResponse> {
+            self.1.set(self.1.get() + 1);
+            Err(crate::Error::transport(self.0, "boom"))
+        }
+    }
+
+    fn failing_client(
+        kind: crate::TransportKind,
+    ) -> (S3Client<FailsWith>, std::rc::Rc<std::cell::Cell<usize>>) {
+        let config = crate::s3::Config::new(
+            "c",
+            "http://127.0.0.1:9000",
+            "bkt",
+            crate::s3::Credentials::new("ak", "sk"),
+        )
+        .unwrap();
+        let sends = std::rc::Rc::new(std::cell::Cell::new(0));
+        let client = S3Client::with_clock(
+            config,
+            FailsWith(kind, sends.clone()),
+            std::sync::Arc::new(crate::time::FixedClock::new(T0)),
+        );
+        (client, sends)
+    }
+
+    #[test]
+    fn stops_after_one_attempt_when_transport_failure_cannot_resolve_itself() {
+        // Arrange
+        use crate::TransportKind::{Cancelled, Tls, TooLarge};
+        let kinds = [Tls, TooLarge, Cancelled];
+        // Act
+        let sent: Vec<usize> = kinds
+            .iter()
+            .map(|kind| {
+                let (mut c, sends) = failing_client(*kind);
+                let out = c.put_object(PutObject::new("k", b"v".to_vec()));
+                assert_eq!(out.unwrap_err().transport_kind(), Some(*kind));
+                sends.get()
+            })
+            .collect();
+        // Assert
+        assert_eq!(sent, [1, 1, 1]);
+    }
+
+    #[test]
+    fn retries_when_transport_failure_may_pass() {
+        // Arrange
+        let (mut c, sends) = failing_client(crate::TransportKind::TimedOut);
+        // Act
+        let out = c.put_object(PutObject::new("k", b"v".to_vec()));
+        // Assert
+        assert!(out.is_err());
+        assert_eq!(sends.get(), 4);
     }
 
     fn remote_over_http(allow: bool) -> S3Client<Counter> {

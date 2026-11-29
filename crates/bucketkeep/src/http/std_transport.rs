@@ -12,7 +12,7 @@ use ureq::Agent;
 use ureq::http;
 
 use super::{Headers, HttpRequest, HttpResponse, Method, Scheme, Transport};
-use crate::{Error, Result};
+use crate::{Error, Result, TransportKind};
 
 /// Limits and policy for [`StdTransport`].
 #[derive(Debug, Clone)]
@@ -63,8 +63,55 @@ impl StdTransport {
     }
 }
 
-fn transport(e: impl std::fmt::Display) -> Error {
-    Error::Transport(e.to_string())
+/// Classify a `ureq` failure. This is the only place that knows `ureq`'s error type.
+fn transport(e: ureq::Error, https: bool) -> Error {
+    let kind = match &e {
+        ureq::Error::Timeout(_) | ureq::Error::BodyStalled => TransportKind::TimedOut,
+        ureq::Error::HostNotFound => TransportKind::Lookup,
+        ureq::Error::BodyExceedsLimit(_) => TransportKind::TooLarge,
+        ureq::Error::Tls(_)
+        | ureq::Error::Rustls(_)
+        | ureq::Error::Pem(_)
+        | ureq::Error::TlsRequired => TransportKind::Tls,
+        ureq::Error::Io(io) => io_kind(io, https),
+        _ => TransportKind::Other,
+    };
+    Error::transport(kind, e.to_string())
+}
+
+fn io_kind(e: &std::io::Error, https: bool) -> TransportKind {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::ConnectionRefused => TransportKind::Refused,
+        K::TimedOut | K::WouldBlock => TransportKind::TimedOut,
+        K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => {
+            TransportKind::Interrupted
+        }
+        K::NetworkUnreachable | K::HostUnreachable | K::NetworkDown => TransportKind::NoNetwork,
+        // `rustls` reports handshake and certificate failures as `InvalidData` I/O errors; `ureq`
+        // reports its own parse failures as `Protocol`, so this kind is TLS here.
+        K::InvalidData if https => TransportKind::Tls,
+        _ if is_lookup_failure(e, cfg!(windows)) => TransportKind::Lookup,
+        _ => TransportKind::Other,
+    }
+}
+
+/// Winsock codes for a name that does not resolve: `WSAHOST_NOT_FOUND`, `WSATRY_AGAIN`,
+/// `WSANO_RECOVERY` and `WSANO_DATA`.
+const WINSOCK_LOOKUP_CODES: [i32; 4] = [11001, 11002, 11003, 11004];
+
+/// Whether `e` came from resolving a host name. Resolver failures have no stable `ErrorKind`.
+/// On Windows `std` keeps the Winsock code as the raw OS error; elsewhere it wraps the
+/// `getaddrinfo` failure in a message, which is the last resort.
+fn is_lookup_failure(e: &std::io::Error, windows: bool) -> bool {
+    if windows
+        && e.raw_os_error()
+            .is_some_and(|c| WINSOCK_LOOKUP_CODES.contains(&c))
+    {
+        return true;
+    }
+    e.to_string()
+        .starts_with("failed to lookup address information")
 }
 
 impl Transport for StdTransport {
@@ -92,7 +139,8 @@ impl Transport for StdTransport {
         let request = builder
             .body(req.body.as_slice())
             .map_err(|e| Error::invalid("http request", e.to_string()))?;
-        let mut response = self.agent.run(request).map_err(transport)?;
+        let https = req.url.scheme == Scheme::Https;
+        let mut response = self.agent.run(request).map_err(|e| transport(e, https))?;
         let mut headers = Headers::default();
         for (name, value) in response.headers() {
             headers.append(
@@ -109,7 +157,7 @@ impl Transport for StdTransport {
                 .with_config()
                 .limit(limit)
                 .read_to_vec()
-                .map_err(transport)?
+                .map_err(|e| transport(e, https))?
         };
         Ok(HttpResponse {
             status: response.status().as_u16(),
@@ -127,6 +175,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Duration;
 
     /// Serve `responses` (one per connection, raw bytes) and return the address and the requests seen.
     fn serve(responses: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>) {
@@ -289,7 +338,7 @@ mod tests {
         // Act
         let result = t.send(&req);
         // Assert
-        assert!(matches!(result, Err(crate::Error::Transport(_))));
+        assert!(kind_of(result).is_some());
         assert_eq!(
             server.join().unwrap(),
             0x16,
@@ -310,7 +359,7 @@ mod tests {
         // Act
         let result = t.send(&get(&addr, "/"));
         // Assert
-        assert!(matches!(result, Err(crate::Error::Transport(_))));
+        assert_eq!(kind_of(result), Some(TransportKind::TooLarge));
         server.join().unwrap();
     }
 
@@ -322,12 +371,16 @@ mod tests {
         // Act
         let result = t.send(&get(&addr, "/"));
         // Assert
-        assert!(matches!(result, Err(crate::Error::Transport(_))));
+        assert_eq!(kind_of(result), Some(TransportKind::Other));
         server.join().unwrap();
     }
 
+    fn kind_of(result: Result<HttpResponse>) -> Option<TransportKind> {
+        result.unwrap_err().transport_kind()
+    }
+
     #[test]
-    fn reports_transport_error_when_connection_is_refused() {
+    fn reports_refused_when_connection_is_refused() {
         // Arrange
         let addr = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -337,11 +390,49 @@ mod tests {
         // Act
         let result = t.send(&get(&addr, "/"));
         // Assert
-        assert!(matches!(result, Err(crate::Error::Transport(_))));
+        assert_eq!(kind_of(result), Some(TransportKind::Refused));
     }
 
     #[test]
-    fn reports_transport_error_when_body_is_cut_short() {
+    fn recognises_lookup_when_windows_reports_host_not_found() {
+        // Arrange
+        let e = std::io::Error::from_raw_os_error(11001);
+        // Act
+        let on_windows = is_lookup_failure(&e, true);
+        let elsewhere = is_lookup_failure(&e, false);
+        // Assert
+        assert!(on_windows);
+        assert!(!elsewhere);
+    }
+
+    #[test]
+    fn recognises_lookup_when_getaddrinfo_message_is_wrapped() {
+        // Arrange
+        let e = std::io::Error::other(
+            "failed to lookup address information: Name or service not known",
+        );
+        // Act
+        let found = is_lookup_failure(&e, false);
+        // Assert
+        assert!(found);
+    }
+
+    #[test]
+    fn reports_lookup_when_host_does_not_resolve() {
+        // Arrange
+        let mut t = StdTransport::new(StdTransportOptions::default());
+        let req = HttpRequest::new(
+            Method::Get,
+            Url::parse("https://bucketkeep-test.invalid/").unwrap(),
+        );
+        // Act
+        let result = t.send(&req);
+        // Assert
+        assert_eq!(kind_of(result), Some(TransportKind::Lookup));
+    }
+
+    #[test]
+    fn reports_interrupted_when_body_is_cut_short() {
         // Arrange
         let (addr, server) = serve(vec![
             b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc".to_vec(),
@@ -350,7 +441,68 @@ mod tests {
         // Act
         let result = t.send(&get(&addr, "/"));
         // Assert
-        assert!(matches!(result, Err(crate::Error::Transport(_))));
+        assert_eq!(kind_of(result), Some(TransportKind::Interrupted));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reports_interrupted_when_server_closes_before_answering() {
+        // Arrange
+        let (addr, server) = serve(vec![Vec::new()]);
+        let mut t = StdTransport::new(StdTransportOptions::default());
+        // Act
+        let result = t.send(&get(&addr, "/"));
+        // Assert
+        assert_eq!(kind_of(result), Some(TransportKind::Interrupted));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reports_timed_out_when_server_never_answers() {
+        // Arrange
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Hold the connection open, silent, until the client has given up.
+            let _ = done_rx.recv();
+            drop(stream);
+        });
+        let mut t = StdTransport::new(StdTransportOptions {
+            io_timeout: Duration::from_millis(200),
+            ..Default::default()
+        });
+        // Act
+        let result = t.send(&get(&addr, "/"));
+        done_tx.send(()).unwrap();
+        // Assert
+        assert_eq!(kind_of(result), Some(TransportKind::TimedOut));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn reports_tls_when_server_answers_handshake_with_plain_text() {
+        // Arrange
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 5];
+            stream.read_exact(&mut hello).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                .unwrap();
+        });
+        let mut t = StdTransport::new(StdTransportOptions::default());
+        let req = HttpRequest::new(
+            Method::Get,
+            Url::parse(&format!("https://{addr}/")).unwrap(),
+        );
+        // Act
+        let result = t.send(&req);
+        // Assert
+        assert_eq!(kind_of(result), Some(TransportKind::Tls));
         server.join().unwrap();
     }
 

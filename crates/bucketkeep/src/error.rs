@@ -20,6 +20,79 @@ pub struct ServiceError {
     pub resource: Option<String>,
 }
 
+/// Why moving bytes failed, so callers can react (offer "check your connection", fix a
+/// certificate, stop retrying) without parsing messages.
+///
+/// A transport that cannot tell uses [`TransportKind::Other`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TransportKind {
+    /// No route to the network (offline, network or host unreachable).
+    NoNetwork,
+    /// The host name did not resolve.
+    Lookup,
+    /// The server actively refused the connection.
+    Refused,
+    /// A connect, read or write deadline passed.
+    TimedOut,
+    /// The connection broke mid-exchange: reset, closed early, truncated body.
+    Interrupted,
+    /// The TLS handshake or certificate validation failed.
+    Tls,
+    /// The response exceeded the size limit.
+    TooLarge,
+    /// The caller abandoned the request.
+    Cancelled,
+    /// Anything else, or a transport that does not classify its failures.
+    Other,
+}
+
+impl TransportKind {
+    /// A stable snake_case name, as the WASM API reports it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNetwork => "no_network",
+            Self::Lookup => "lookup",
+            Self::Refused => "refused",
+            Self::TimedOut => "timed_out",
+            Self::Interrupted => "interrupted",
+            Self::Tls => "tls",
+            Self::TooLarge => "too_large",
+            Self::Cancelled => "cancelled",
+            Self::Other => "other",
+        }
+    }
+
+    /// The kind named by [`TransportKind::as_str`]; unknown names give [`TransportKind::Other`].
+    pub fn from_name(name: &str) -> Self {
+        [
+            Self::NoNetwork,
+            Self::Lookup,
+            Self::Refused,
+            Self::TimedOut,
+            Self::Interrupted,
+            Self::Tls,
+            Self::TooLarge,
+            Self::Cancelled,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == name)
+        .unwrap_or(Self::Other)
+    }
+
+    /// Whether the same request may succeed if sent again. Certificate failures, oversize
+    /// responses and cancellations will not fix themselves.
+    pub fn is_retryable(self) -> bool {
+        !matches!(self, Self::Tls | Self::TooLarge | Self::Cancelled)
+    }
+}
+
+impl fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Everything that can go wrong in bucketkeep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -47,7 +120,12 @@ pub enum Error {
     /// A conditional GET found the object unchanged (HTTP 304).
     NotModified,
     /// Moving bytes failed: connection refused or reset, timeout, truncated response.
-    Transport(String),
+    Transport {
+        /// What kind of failure, for programmatic handling.
+        kind: TransportKind,
+        /// The transport's own description.
+        detail: String,
+    },
     /// Data read back does not match its hash or authentication tag.
     Integrity(String),
     /// Decryption or key derivation failed.
@@ -81,10 +159,26 @@ impl Error {
         }
     }
 
+    /// Shorthand for [`Error::Transport`].
+    pub fn transport(kind: TransportKind, detail: impl Into<String>) -> Self {
+        Self::Transport {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// The failure kind when this is a transport error.
+    pub fn transport_kind(&self) -> Option<TransportKind> {
+        match self {
+            Self::Transport { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
     /// Whether retrying the same request may succeed: transport failures, throttling and 5xx.
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Transport(_) => true,
+            Self::Transport { kind, .. } => kind.is_retryable(),
             Self::Service(e) => {
                 e.status == 429
                     || e.status >= 500
@@ -116,7 +210,7 @@ impl fmt::Display for Error {
             Self::NotFound(what) => write!(f, "not found: {what}"),
             Self::Precondition => f.write_str("precondition failed"),
             Self::NotModified => f.write_str("not modified"),
-            Self::Transport(why) => write!(f, "transport failed: {why}"),
+            Self::Transport { kind, detail } => write!(f, "transport failed ({kind}): {detail}"),
             Self::Integrity(why) => write!(f, "integrity check failed: {why}"),
             Self::Crypto(why) => write!(f, "crypto failed: {why}"),
             Self::ClientIdClash(id) => write!(
@@ -160,11 +254,56 @@ mod tests {
     #[test]
     fn reports_retryable_when_transport_error() {
         // Arrange
-        let err = Error::Transport("connection reset".into());
+        let err = Error::transport(TransportKind::Interrupted, "connection reset");
         // Act
         let retryable = err.is_retryable();
         // Assert
         assert!(retryable);
+    }
+
+    #[test]
+    fn reports_not_retryable_when_transport_failure_cannot_resolve_itself() {
+        // Arrange
+        let kinds = [
+            TransportKind::Tls,
+            TransportKind::TooLarge,
+            TransportKind::Cancelled,
+        ];
+        // Act
+        let retryable: Vec<bool> = kinds
+            .iter()
+            .map(|k| Error::transport(*k, "x").is_retryable())
+            .collect();
+        // Assert
+        assert_eq!(retryable, [false, false, false]);
+    }
+
+    #[test]
+    fn exposes_kind_when_error_is_transport() {
+        // Arrange
+        let err = Error::transport(TransportKind::Lookup, "no such host");
+        // Act
+        let (kind, other, text) = (
+            err.transport_kind(),
+            Error::Precondition.transport_kind(),
+            err.to_string(),
+        );
+        // Assert
+        assert_eq!(kind, Some(TransportKind::Lookup));
+        assert_eq!(other, None);
+        assert_eq!(text, "transport failed (lookup): no such host");
+    }
+
+    #[test]
+    fn round_trips_name_when_kind_is_converted() {
+        // Arrange
+        let kind = TransportKind::TimedOut;
+        // Act
+        let back = TransportKind::from_name(kind.as_str());
+        let unknown = TransportKind::from_name("bogus");
+        // Assert
+        assert_eq!(back, kind);
+        assert_eq!(unknown, TransportKind::Other);
     }
 
     #[test]

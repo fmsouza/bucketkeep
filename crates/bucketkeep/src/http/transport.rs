@@ -109,7 +109,8 @@ impl HttpResponse {
 ///
 /// Implementations do not retry and do not interpret status codes; a non-2xx answer is an
 /// `Ok(HttpResponse)`. Only failures to exchange bytes (refused, reset, timed out, truncated) are
-/// `Err(Error::Transport(..))`.
+/// `Err(Error::Transport { .. })`, built with [`Error::transport`](crate::Error::transport) and the [`TransportKind`](crate::TransportKind)
+/// that fits (`Other` when unsure); the client does not retry `Tls`, `TooLarge` or `Cancelled`.
 pub trait Transport {
     /// Send `req` and return the full response.
     fn send(&mut self, req: &HttpRequest) -> Result<HttpResponse>;

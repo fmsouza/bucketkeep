@@ -387,6 +387,7 @@ fn round_trips_http_messages_when_host_bridge_encodes_them() {
     let sent = json::parse(&request_to_json(&req)).unwrap();
     let resp = response_from_json(resp_json.as_bytes()).unwrap();
     let failed = response_from_json(br#"{"error":"connection refused"}"#);
+    let typed = response_from_json(br#"{"error":"slow","kind":"timed_out"}"#);
     // Assert
     assert_eq!(
         sent.get("url").and_then(Value::as_str),
@@ -400,7 +401,14 @@ fn round_trips_http_messages_when_host_bridge_encodes_them() {
         (resp.status, resp.headers.get("etag"), resp.body.as_slice()),
         (201, Some("e"), &b"r"[..])
     );
-    assert!(matches!(failed, Err(bucketkeep::Error::Transport(_))));
+    assert_eq!(
+        failed.unwrap_err().transport_kind(),
+        Some(bucketkeep::TransportKind::Other)
+    );
+    assert_eq!(
+        typed.unwrap_err().transport_kind(),
+        Some(bucketkeep::TransportKind::TimedOut)
+    );
 }
 
 fn remote_prepare(insecure: &str) -> String {

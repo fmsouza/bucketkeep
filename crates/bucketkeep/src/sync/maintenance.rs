@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::http::Transport;
 use crate::json;
 use crate::s3::PutObject;
-use crate::{Error, Result};
+use crate::{Error, Result, TransportKind};
 
 use super::lease::Lease;
 use super::record::is_hash;
@@ -217,10 +217,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
         let out = self.s3.delete_objects(&refs)?;
         if let Some(f) = out.errors.first() {
-            return Err(Error::Transport(format!(
-                "could not delete {}: {}",
-                f.key, f.code
-            )));
+            return Err(Error::transport(
+                TransportKind::Other,
+                format!("could not delete {}: {}", f.key, f.code),
+            ));
         }
         Ok(keys.len())
     }

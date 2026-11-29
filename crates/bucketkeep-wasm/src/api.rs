@@ -15,7 +15,7 @@ use bucketkeep::sync::{
     ReplicaOptions, Retention, RevId, Revision, StateStore, SyncReport,
 };
 use bucketkeep::time::{Clock, FixedClock};
-use bucketkeep::{Error, Result};
+use bucketkeep::{Error, Result, TransportKind};
 
 /// What the embedding host provides: a way to move HTTP bytes and the time.
 pub trait Host {
@@ -204,13 +204,18 @@ pub fn request_to_json(req: &HttpRequest) -> String {
     .to_json()
 }
 
-/// Parse the host's answer: `{status, headers, body_b64}` or `{error: "..."}`.
+/// Parse the host's answer: `{status, headers, body_b64}` or `{error: "...", kind?: "..."}`, where
+/// `kind` is a [`TransportKind`] name (`timed_out`, `refused`, ...) and defaults to `other`.
 pub fn response_from_json(bytes: &[u8]) -> Result<HttpResponse> {
     let text =
         std::str::from_utf8(bytes).map_err(|_| Error::parse("host response", "not UTF-8"))?;
     let v = json::parse(text)?;
     if let Some(e) = v.get("error").and_then(Value::as_str) {
-        return Err(Error::Transport(e.to_string()));
+        let kind = v
+            .get("kind")
+            .and_then(Value::as_str)
+            .map_or(TransportKind::Other, TransportKind::from_name);
+        return Err(Error::transport(kind, e));
     }
     let status = u16::try_from(u64_arg(&v, "status")?)
         .map_err(|_| Error::parse("host response", "bad status"))?;
@@ -245,7 +250,7 @@ fn error_value(e: &Error) -> Value {
         Error::NotFound(_) => "not_found",
         Error::Precondition => "precondition",
         Error::NotModified => "not_modified",
-        Error::Transport(_) => "transport",
+        Error::Transport { .. } => "transport",
         Error::Integrity(_) => "integrity",
         Error::Crypto(_) => "crypto",
         Error::ClientIdClash(_) => "client_id_clash",
@@ -259,6 +264,9 @@ fn error_value(e: &Error) -> Value {
         ("kind", Value::from(kind)),
         ("message", Value::from(e.to_string())),
     ];
+    if let Some(k) = e.transport_kind() {
+        fields.push(("transport_kind", Value::from(k.as_str())));
+    }
     if let Error::Service(s) = e {
         fields.push(("status", Value::from(u64::from(s.status))));
         fields.push(("code", Value::from(s.code.as_str())));
