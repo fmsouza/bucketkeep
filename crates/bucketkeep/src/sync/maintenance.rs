@@ -169,37 +169,46 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             ));
         }
         let previous_keys = self.snapshot_keys()?;
-        let mut previous = None;
-        for key in previous_keys.iter().rev() {
-            if let Some(s) = self.read_snapshot(key)? {
-                previous = Some(s);
-                break;
-            }
-        }
-        self.state = retain(&self.state, &opts.retention);
-        // The state was replaced, not extended: the appended changes cannot describe it.
-        self.persist.force_full = true;
+        // The retained state is only adopted (and the local state rewritten in full) once its
+        // snapshot is in the bucket: a failed upload leaves the replica exactly as it was, so
+        // retrying a compaction that keeps failing costs the upload and nothing else.
+        let retained = retain(&self.state, &opts.retention);
         self.local.hlc = self.local.hlc.tick(self.now_ms());
         let hlc = self.local.hlc;
-        self.save()?;
         let snap = Snapshot::of(
-            &self.state,
+            &retained,
             self.local.cursors.clone(),
             hlc,
             self.client.clone(),
         );
         let snapshot_key = self.key(&format!("snapshots/{}-{}.json", hlc.encode(), self.client));
         let text = snap.to_json();
+        let revisions_kept = snap.revisions.len();
+        drop(snap);
         let size = text.len() as u64;
         self.say("compact", &snapshot_key, Phase::Compact, 0, Some(size));
         self.put_packed(&snapshot_key, text.as_bytes(), "application/json")?;
         self.say("compact", &snapshot_key, Phase::Compact, size, Some(size));
+        drop(text);
+        self.state = retained;
+        // The state was replaced, not extended: the appended changes cannot describe it.
+        self.persist.force_full = true;
+        self.save()?;
+        // Only the cursors of the snapshot before this one are needed, to prune what it covered;
+        // it is read now that the new one is written, not on every attempt.
+        let mut previous = None;
+        for key in previous_keys.iter().rev() {
+            if let Some(s) = self.read_snapshot(key)? {
+                previous = Some(s.cursors);
+                break;
+            }
+        }
 
         // Deleting is only safe while the lease is still ours.
         lease.renew(&mut self.s3, LEASE_TTL_MS)?;
         let mut journal_deleted = 0;
-        if let Some(prev) = previous {
-            for (c, &upto) in &prev.cursors {
+        if let Some(cursors) = previous {
+            for (c, &upto) in &cursors {
                 journal_deleted += self.prune_journal(c, upto)?;
             }
         }
@@ -211,7 +220,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let snapshots_deleted = self.delete_keys(&doomed)?;
         Ok(CompactReport {
             snapshot_key,
-            revisions_kept: snap.revisions.len(),
+            revisions_kept,
             journal_deleted,
             snapshots_deleted,
         })
