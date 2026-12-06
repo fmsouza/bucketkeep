@@ -737,3 +737,117 @@ fn stops_compaction_before_deleting_when_the_lease_was_lost() {
         journal_before
     );
 }
+
+/// Make the state big enough that its snapshot spans several of `part`-byte parts.
+fn fill(r: &mut Replica<Server, MemoryStateStore>, files: usize) {
+    for i in 0..files {
+        let name = format!("photo/{i:05}/develop");
+        r.put(&name, &bytes(512, i as u64), PutOptions::default())
+            .unwrap();
+    }
+    r.sync().unwrap();
+}
+
+#[test]
+fn compacts_when_snapshot_is_larger_than_the_proxys_request_limit() {
+    // Arrange
+    const LIMIT: usize = 16 * 1024;
+    let net = net();
+    net.server.set_min_part_size(1024);
+    let opts = ReplicaOptions {
+        inline_max: 1024,
+        part_size: 8 * 1024,
+        ..ReplicaOptions::default()
+    };
+    let mut a = open_with(&net, "a", opts);
+    fill(&mut a, 120);
+    net.server.clear_requests();
+    for _ in 0..4 {
+        net.server.fail_next(
+            |req| req.body.len() > LIMIT,
+            crate::adapter::Fault::Status(413, "EntityTooLarge"),
+        );
+    }
+    // Act
+    let report = a.compact(&CompactOptions::default());
+    // Assert
+    assert!(report.is_ok(), "{report:?}");
+    let largest = net
+        .server
+        .requests()
+        .iter()
+        .map(|r| r.body_len)
+        .max()
+        .unwrap();
+    assert!(largest <= LIMIT, "a request carried {largest} bytes");
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    b.sync().unwrap();
+    assert_eq!(b.list("photo").len(), 120);
+}
+
+#[test]
+fn writes_compressed_snapshot_that_any_replica_reads_when_compress_is_on() {
+    // Arrange
+    let net = net();
+    let opts = ReplicaOptions {
+        inline_max: 1024,
+        compress: true,
+        ..ReplicaOptions::default()
+    };
+    let mut a = open_with(&net, "a", opts);
+    fill(&mut a, 40);
+    a.compact(&CompactOptions::default()).unwrap();
+    a.put("late", b"late", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Act
+    let report = a.compact(&CompactOptions::default()).unwrap();
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    b.sync().unwrap();
+    // Assert
+    let raw = net.server.object("bkt", &report.snapshot_key).unwrap();
+    assert!(raw.starts_with(b"BKZ1"), "snapshot was not compressed");
+    assert!(report.journal_deleted > 0, "{report:?}");
+    assert_eq!(b.list("photo").len(), 40);
+    assert_eq!(b.get("late").unwrap(), b"late");
+}
+
+#[test]
+fn reads_compressed_journal_entries_when_peer_does_not_compress() {
+    // Arrange
+    let net = net();
+    let packed = ReplicaOptions {
+        compress: true,
+        ..ReplicaOptions::default()
+    };
+    let mut a = open_with(&net, "a", packed);
+    let mut b = open_with(&net, "b", ReplicaOptions::default());
+    // Act
+    a.put("doc", &b"{\"x\":1}".repeat(300), PutOptions::default())
+        .unwrap();
+    a.sync().unwrap();
+    b.sync().unwrap();
+    // Assert
+    let journal = keys_under(&net, ".bucketkeep/journal/a/");
+    let raw = net.server.object("bkt", &journal[0]).unwrap();
+    assert!(raw.starts_with(b"BKZ1"), "journal entry was not compressed");
+    assert_eq!(b.get("doc").unwrap(), b"{\"x\":1}".repeat(300));
+}
+
+#[test]
+fn round_trips_compressed_documents_when_encryption_is_on() {
+    // Arrange
+    let net = net();
+    let opts = ReplicaOptions {
+        compress: true,
+        ..encrypted()
+    };
+    let mut a = open_with(&net, "a", opts);
+    a.put("f", b"secret", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    a.compact(&CompactOptions::default()).unwrap();
+    // Act
+    let mut b = open_with(&net, "b", encrypted());
+    b.sync().unwrap();
+    // Assert
+    assert_eq!(b.get("f").unwrap(), b"secret");
+}

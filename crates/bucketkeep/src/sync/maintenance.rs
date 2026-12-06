@@ -192,7 +192,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let text = snap.to_json();
         let size = text.len() as u64;
         self.say("compact", &snapshot_key, Phase::Compact, 0, Some(size));
-        self.put_body(&snapshot_key, text.as_bytes(), "application/json")?;
+        self.put_packed(&snapshot_key, text.as_bytes(), "application/json")?;
         self.say("compact", &snapshot_key, Phase::Compact, size, Some(size));
 
         // Deleting is only safe while the lease is still ours.

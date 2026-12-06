@@ -215,6 +215,12 @@ fn options(args: &Value) -> Result<ReplicaOptions> {
     if let Some(n) = opt_u64(v, "inline_max") {
         o.inline_max = usize::try_from(n).map_err(|_| Error::invalid("inline_max", "too large"))?;
     }
+    if let Some(n) = opt_u64(v, "part_size") {
+        o.part_size = usize::try_from(n).map_err(|_| Error::invalid("part_size", "too large"))?;
+    }
+    if let Some(b) = v.get("compress").and_then(Value::as_bool) {
+        o.compress = b;
+    }
     if let Some(b) = v.get("oplog").and_then(Value::as_bool) {
         o.oplog = b;
     }
