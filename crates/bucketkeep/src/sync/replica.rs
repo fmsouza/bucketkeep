@@ -70,8 +70,10 @@ pub struct ReplicaOptions {
     pub part_size: usize,
     /// Compress snapshots and journal entries (zlib) before they are sealed and written. JSON
     /// state shrinks several times over. Every replica reads compressed and plain documents alike,
-    /// whatever this says; engines before this option existed cannot read compressed ones, so turn
-    /// it on once every replica of the namespace runs an engine that has it. Off by default.
+    /// whatever this says. Engines before this option existed cannot read compressed ones, so
+    /// documents stay plain until every other client's record (see
+    /// [`ReplicaOptions::client_info`]) says it reads them; clients that publish no record are not
+    /// counted. Off by default.
     pub compress: bool,
     /// Encrypt everything written (journal, snapshots, blobs, logs).
     pub encryption: Option<EncryptionKey>,
@@ -330,6 +332,9 @@ pub struct Replica<T: Transport, S: StateStore> {
     pub(super) batch: Option<super::batch::BatchState>,
     /// The client info last written to the bucket by this session.
     pub(super) client_written: Option<ClientInfo>,
+    /// Whether every other client's record said it reads compressed documents, the last time
+    /// they were checked ([`Replica::check_packing`]).
+    pub(super) peers_read_packed: bool,
     /// The batch of revisions being folded, while one is (see [`Replica::begin_batch`]).
     tracker: Option<Tracker>,
     /// Conflicts the resolver settled, by the heads it settled. A conflict settled without a
@@ -666,6 +671,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             persist,
             batch: None,
             client_written: None,
+            peers_read_packed: false,
             tracker: None,
             settled_heads: BTreeMap::new(),
             client_cancel,
@@ -792,9 +798,10 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    /// A document as it is written: compressed when [`ReplicaOptions::compress`] is on.
+    /// A document as it is written: compressed when [`ReplicaOptions::compress`] is on and every
+    /// other client reads compressed documents ([`Replica::check_packing`]).
     pub(super) fn pack_doc(&self, plain: &[u8]) -> Vec<u8> {
-        if !self.opts.compress {
+        if !(self.opts.compress && self.peers_read_packed) {
             return plain.to_vec();
         }
         let mut out = PACKED.to_vec();
@@ -2312,6 +2319,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         let Some(ob) = self.local.outbox.clone() else {
             return Ok(());
         };
+        self.check_packing();
         let key = self.journal_key(&self.client.clone(), ob.seq);
         let size = ob.body.len() as u64;
         self.say("push", &key, Phase::PushCommit, 0, Some(size));

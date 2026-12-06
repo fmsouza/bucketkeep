@@ -357,3 +357,122 @@ fn skips_a_record_when_it_fails_to_open_under_encryption() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].id.as_str(), "a");
 }
+
+/// A record as engines older than 0.4 write it: it says nothing about compressed documents.
+const OLD_RECORD: &[u8] =
+    br#"{"v":1,"name":"Old","platform":"ios","app_version":"0.1.0","last_seen_ms":1}"#;
+
+fn compressing(name: &str) -> ReplicaOptions {
+    ReplicaOptions {
+        compress: true,
+        ..named(name)
+    }
+}
+
+fn bodies_under(net: &Net, prefix: &str) -> Vec<Vec<u8>> {
+    net.server
+        .keys("bkt")
+        .into_iter()
+        .filter(|k| k.starts_with(prefix))
+        .filter_map(|k| net.server.object("bkt", &k))
+        .collect()
+}
+
+fn is_packed(body: &[u8]) -> bool {
+    body.starts_with(b"BKZ1")
+}
+
+#[test]
+fn advertises_reading_compressed_documents_when_it_publishes_its_record() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", named("A"));
+    // Act
+    a.sync().unwrap();
+    // Assert
+    assert!(find(&a.clients().unwrap(), "a").reads_compressed);
+}
+
+#[test]
+fn reads_no_support_for_compressed_documents_when_record_is_from_an_older_engine() {
+    // Arrange
+    let net = net();
+    net.server
+        .insert("bkt", ".bucketkeep/clients/old.json", OLD_RECORD.to_vec());
+    let mut a = open_with(&net, "a", named("A"));
+    // Act
+    let records = a.clients().unwrap();
+    // Assert
+    assert!(!find(&records, "old").reads_compressed);
+}
+
+#[test]
+fn writes_plain_journal_entries_when_a_client_cannot_read_compressed_ones() {
+    // Arrange
+    let net = net();
+    net.server
+        .insert("bkt", ".bucketkeep/clients/old.json", OLD_RECORD.to_vec());
+    let mut a = open_with(&net, "a", compressing("A"));
+    a.put("a.txt", b"1", PutOptions::default()).unwrap();
+    // Act
+    a.sync().unwrap();
+    // Assert
+    let bodies = bodies_under(&net, ".bucketkeep/journal/a/");
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|b| !is_packed(b)));
+}
+
+#[test]
+fn writes_a_plain_snapshot_when_a_client_cannot_read_compressed_ones() {
+    // Arrange
+    let net = net();
+    net.server
+        .insert("bkt", ".bucketkeep/clients/old.json", OLD_RECORD.to_vec());
+    let mut a = open_with(&net, "a", compressing("A"));
+    a.put("a.txt", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    // Act
+    a.compact(&CompactOptions::default()).unwrap();
+    // Assert
+    let bodies = bodies_under(&net, ".bucketkeep/snapshots/");
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|b| !is_packed(b)));
+}
+
+#[test]
+fn compresses_journal_entries_when_every_other_client_reads_them() {
+    // Arrange
+    let net = net();
+    let mut b = open_with(&net, "b", named("B"));
+    b.sync().unwrap();
+    let mut a = open_with(&net, "a", compressing("A"));
+    a.put("a.txt", b"1", PutOptions::default()).unwrap();
+    // Act
+    a.sync().unwrap();
+    // Assert
+    let bodies = bodies_under(&net, ".bucketkeep/journal/a/");
+    assert!(!bodies.is_empty());
+    assert!(bodies.iter().all(|b| is_packed(b)));
+}
+
+#[test]
+fn compresses_when_the_last_older_client_has_moved_to_a_newer_engine() {
+    // Arrange
+    let net = net();
+    net.server
+        .insert("bkt", ".bucketkeep/clients/old.json", OLD_RECORD.to_vec());
+    let mut a = open_with(&net, "a", compressing("A"));
+    a.put("a.txt", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    let mut upgraded = open_with(&net, "old", named("Old"));
+    upgraded.sync().unwrap();
+    a.put("a.txt", b"2", PutOptions::default()).unwrap();
+    // Act
+    a.sync().unwrap();
+    // Assert
+    let packed = bodies_under(&net, ".bucketkeep/journal/a/")
+        .iter()
+        .filter(|b| is_packed(b))
+        .count();
+    assert_eq!(packed, 1);
+}

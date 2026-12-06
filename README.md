@@ -344,7 +344,7 @@ writes where the store supports them), so only one replica does maintenance at a
 | `inline_max` | 4096 | Content up to this size lives in the journal record. |
 | `chunk_params` | 256 KiB / 1 MiB / 4 MiB | Chunk sizes (min/avg/max). |
 | `part_size` | 8 MiB | Snapshots, journal entries and logs larger than this go up as a multipart upload in parts of this size, so no request is bigger (proxies such as Cloudflare cap request bodies at 100 MB). At least 5 MiB on real S3. |
-| `compress` | `false` | Compress snapshots and journal entries (zlib) before sealing and writing them. Every replica reads compressed and plain documents; engines older than 0.4 cannot read compressed ones, so turn it on once every replica runs 0.4 or later. |
+| `compress` | `false` | Compress snapshots and journal entries (zlib) before sealing and writing them. Every replica reads compressed and plain documents. Engines older than 0.4 cannot read compressed ones, so documents stay plain until every other client's record says it reads them (0.4 and later say so); clients that publish no record are not counted. |
 | `encryption` | none | `EncryptionKey::from_bytes` or `from_passphrase`: journal, snapshots, blobs and logs are sealed with ChaCha20-Poly1305 and blob names are keyed hashes. The bucket then holds no paths, names or content in the clear. |
 | `oplog` | `false` | Write a JSON-lines log of every S3 call and engine operation under `.bucketkeep/logs/<client>/<session>/`. Never headers, credentials or content. |
 | `mirror` | `false` | Also keep each file's current content as a plain object at its own path, for tools that read the bucket directly. Not available with encryption. |
