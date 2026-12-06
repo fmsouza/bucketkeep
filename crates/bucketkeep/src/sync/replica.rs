@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 use crate::crypto::sha256;
-use crate::encoding::hex;
+use crate::encoding::{hex, zlib};
 use crate::http::Transport;
 use crate::json::{self, Value};
-use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client};
+use crate::s3::{GetObject, ListObjectsV2, PutObject, S3Client, UploadOptions};
 use crate::{CallOptions, Error, Phase, Result};
 
 use super::changes::{Change, Cursor, Feed, Origin, Tracker, visible_of};
@@ -34,6 +34,13 @@ pub const DEFAULT_CHANGE_FEED_LIMIT: usize = 10_000;
 const BLOB_REFRESH_MS: u64 = super::maintenance::MIN_GC_GRACE_MS / 2;
 /// The most a read reserves up front for content of a size its record claims.
 const MAX_PREALLOC: u64 = 64 * 1024 * 1024;
+/// Default [`ReplicaOptions::part_size`]: 8 MiB.
+pub const DEFAULT_PART_SIZE: usize = 8 * 1024 * 1024;
+/// The first bytes of a document the engine compressed (inside any encryption). No JSON or NDJSON
+/// document starts with them, so plain documents are told apart without a flag.
+const PACKED: &[u8; 4] = b"BKZ1";
+/// The most a compressed document may expand to (a damaged stream could grow without bound).
+const MAX_DOC_BYTES: usize = 1 << 30;
 
 /// How a replica behaves.
 pub struct ReplicaOptions {
@@ -55,6 +62,17 @@ pub struct ReplicaOptions {
     pub inline_max: usize,
     /// Chunk sizes for larger content.
     pub chunk_params: ChunkParams,
+    /// Documents the engine writes (snapshots, journal entries, logs) larger than this many bytes
+    /// go up as a multipart upload in parts of this size, so no single request carries more.
+    /// Proxies in front of a bucket often cap request bodies (Cloudflare at 100 MB), and a large
+    /// single PUT is also the request most likely to outlast a read timeout. Real S3 needs at
+    /// least 5 MiB for every part but the last.
+    pub part_size: usize,
+    /// Compress snapshots and journal entries (zlib) before they are sealed and written. JSON
+    /// state shrinks several times over. Every replica reads compressed and plain documents alike,
+    /// whatever this says; engines before this option existed cannot read compressed ones, so turn
+    /// it on once every replica of the namespace runs an engine that has it. Off by default.
+    pub compress: bool,
     /// Encrypt everything written (journal, snapshots, blobs, logs).
     pub encryption: Option<EncryptionKey>,
     /// Write an operation log under `.bucketkeep/logs/`.
@@ -102,6 +120,8 @@ impl std::fmt::Debug for ReplicaOptions {
             .field("resolver", &self.resolver.is_some())
             .field("inline_max", &self.inline_max)
             .field("chunk_params", &self.chunk_params)
+            .field("part_size", &self.part_size)
+            .field("compress", &self.compress)
             .field("encryption", &self.encryption.is_some())
             .field("oplog", &self.oplog)
             .field("mirror", &self.mirror)
@@ -121,6 +141,8 @@ impl Default for ReplicaOptions {
             resolver: None,
             inline_max: 4096,
             chunk_params: ChunkParams::default(),
+            part_size: DEFAULT_PART_SIZE,
+            compress: false,
             encryption: None,
             oplog: false,
             mirror: false,
@@ -760,30 +782,81 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         }
     }
 
-    /// Read and open `key`; `None` if it does not exist.
+    /// The text of a document read from `key`: opened, then decompressed if it was written
+    /// compressed. Never for blobs, whose bytes are the user's and may start with anything.
+    pub(super) fn open_doc(&self, key: &str, data: Vec<u8>) -> Result<Vec<u8>> {
+        let plain = self.open_body(key, data)?;
+        match plain.strip_prefix(PACKED.as_slice()) {
+            Some(stream) => zlib::decompress(stream, MAX_DOC_BYTES),
+            None => Ok(plain),
+        }
+    }
+
+    /// A document as it is written: compressed when [`ReplicaOptions::compress`] is on.
+    pub(super) fn pack_doc(&self, plain: &[u8]) -> Vec<u8> {
+        if !self.opts.compress {
+            return plain.to_vec();
+        }
+        let mut out = PACKED.to_vec();
+        out.extend_from_slice(&zlib::compress(plain));
+        out
+    }
+
+    /// Read and open the document at `key`; `None` if it does not exist.
     pub(super) fn get_body(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
         match self.s3.get_object(GetObject::new(key)) {
             Ok(o) => {
                 self.moved += o.body.len() as u64;
-                self.open_body(key, o.body).map(Some)
+                self.open_doc(key, o.body).map(Some)
             }
             Err(Error::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// Seal and write `key`.
+    /// Seal and write the document `key` as it is (never compressed: logs and markers are read
+    /// by tools that expect plain text).
     pub(super) fn put_body(
         &mut self,
         key: &str,
         plaintext: &[u8],
         content_type: &str,
     ) -> Result<()> {
-        let mut put = PutObject::new(key, self.seal_body(key, plaintext)?);
-        put.content_type = Some(content_type.into());
-        self.s3.put_object(put)?;
+        let sealed = self.seal_body(key, plaintext)?;
+        self.write_doc(key, &sealed, content_type, None)?;
         self.moved += plaintext.len() as u64;
         Ok(())
+    }
+
+    /// Compress (when on), seal and write the document `key`.
+    pub(super) fn put_packed(
+        &mut self,
+        key: &str,
+        plaintext: &[u8],
+        content_type: &str,
+    ) -> Result<()> {
+        let sealed = self.seal_body(key, &self.pack_doc(plaintext))?;
+        self.write_doc(key, &sealed, content_type, None)?;
+        self.moved += plaintext.len() as u64;
+        Ok(())
+    }
+
+    /// Write already sealed bytes at `key`: one PUT up to [`ReplicaOptions::part_size`],
+    /// a multipart upload in parts of that size above it.
+    fn write_doc(
+        &mut self,
+        key: &str,
+        sealed: &[u8],
+        content_type: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<()> {
+        let opts = UploadOptions {
+            part_size: self.opts.part_size,
+            content_type: Some(content_type.into()),
+            metadata: Vec::new(),
+            if_none_match: if_none_match.map(str::to_string),
+        };
+        self.s3.upload(key, sealed, &opts).map(|_| ())
     }
 
     pub(super) fn log_engine(&self, op: &str, path: &str) {
@@ -1690,7 +1763,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
                 self.moved += n;
                 self.say("pull", key, Phase::PullJournal, n, Some(n));
                 Ok(self
-                    .open_body(key, o.body)
+                    .open_doc(key, o.body)
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
                     .map_or(Journal::Damaged, Journal::Body))
@@ -2255,12 +2328,9 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             written = true;
         }
         if !written {
-            let mut put = PutObject::new(key.as_str(), self.seal_body(&key, ob.body.as_bytes())?);
-            put.content_type = Some("application/json".into());
-            if self.conditional() {
-                put.if_none_match = Some("*".into());
-            }
-            match self.s3.put_object(put) {
+            let sealed = self.seal_body(&key, &self.pack_doc(ob.body.as_bytes()))?;
+            let if_none_match = self.conditional().then_some("*");
+            match self.write_doc(&key, &sealed, "application/json", if_none_match) {
                 Ok(_) => {}
                 Err(Error::Precondition) => {
                     if exists_with(self)?.as_deref() != Some(ob.body.as_str()) {

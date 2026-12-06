@@ -8,6 +8,8 @@ const APPROVED = new Set([
   'sha2', 'hmac', 'hkdf', 'pbkdf2', 'md-5', 'chacha20poly1305',
   // Formats.
   'serde', 'serde_json', 'quick-xml',
+  // Compression: pure Rust DEFLATE/zlib (rust-lang/flate2's backend), no unsafe, WASM-friendly.
+  'miniz_oxide',
   // Request signing (the AWS SDK's own SigV4 implementation).
   'aws-sigv4', 'aws-credential-types', 'aws-smithy-runtime-api',
   // Native HTTP/1.1 with TLS (not built for WASM).

@@ -53,7 +53,8 @@ and the `Replica` and `S3Client` suites run against both (`*_suites_test.rs`).
 A storage engine that holds credentials and user data is a supply-chain target, and it is also
 the last place for home-grown cryptography, signing or TLS. Standard primitives therefore come
 from maintained, widely reviewed crates: RustCrypto for hashes, MACs, key derivation and AEAD,
-`aws-sigv4` for request signing, `serde_json` and `quick-xml` for the wire formats, and `ureq`
+`aws-sigv4` for request signing, `serde_json` and `quick-xml` for the wire formats, `miniz_oxide`
+for zlib compression of the documents the engine writes, and `ureq`
 with `rustls` for native HTTPS. Each is declared once in the workspace table and must be on the
 reviewed list in `lanekeep/rules/approved-dependencies.rule.ts`; `cargo deny` checks the whole
 graph for advisories, licenses and sources. The WebAssembly build leaves out the HTTP client:
@@ -66,6 +67,14 @@ to its own journal; folding every journal gives each path's heads; more than one
 conflict settled by the policy. Snapshots capture the fold plus every client's journal cursor so
 old journal entries can be deleted, and garbage collection removes chunks no snapshot, journal
 entry or local state references once they are older than a grace period.
+
+Documents the engine writes (snapshots, journal entries, logs, markers) go up as one PUT up to
+`ReplicaOptions::part_size` (8 MiB) and as a multipart upload in parts of that size above it, so
+a snapshot of a large state never needs one huge request: proxies cap request bodies (Cloudflare
+at 100 MB) and a long single PUT is the request most likely to outlast a read timeout. With
+`ReplicaOptions::compress` snapshots and journal entries are zlib-compressed before sealing and
+start with `BKZ1`; readers recognise that prefix (no JSON starts with it) and read plain and
+compressed documents alike. Blobs are never compressed or sniffed: their bytes are the user's.
 
 ## Local state and batching
 
