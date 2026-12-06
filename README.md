@@ -100,6 +100,9 @@ A failed exchange is `Error::Transport { kind, detail }`. `kind` is a `Transport
 `Other`; the enum is `#[non_exhaustive]`), so an app can say "check your connection" or "fix the
 certificate" without parsing text. `Error::transport_kind()` reads it from any `Error`. The client
 retries every kind except `Tls`, `TooLarge` and `Cancelled`, which `is_retryable()` also excludes.
+How long it keeps trying is the `Config`'s `RetryPolicy` (`Config::with_retry`): the default makes
+4 attempts within about a second, right for calls someone is waiting on; `RetryPolicy::patient()`
+makes 10 over 75–150 s, for background sync that should ride out a blip or a proxy restart.
 A call stopped through its `CancelToken` (see [Progress and cancellation](#progress-and-cancellation))
 fails with `Error::Cancelled`; a transport that reports `TransportKind::Cancelled` is mapped to it.
 A custom `Transport` builds its failures with `Error::transport(kind, detail)`; a WASM host may
