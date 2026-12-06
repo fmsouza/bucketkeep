@@ -89,16 +89,7 @@ jobs:
       - run: rustup toolchain install
       - name: Stamp the version
         run: |
-          cargo fetch --locked
-          sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/; s/^bucketkeep = \{ version = \"[^\"]*\"/bucketkeep = { version = \"$VERSION\"/" Cargo.toml
-          cargo update --workspace --offline
-          grep -q "^version = \"$VERSION\"" Cargo.toml
-          # The README's install snippets pin the git tag; point them at the release being cut.
-          sed -i -E "s#(github\.com/fmsouza/bucketkeep\", tag = \")v[0-9]+\.[0-9]+\.[0-9]+\"#\1v$VERSION\"#g" README.md
-          if grep -E 'github\.com/fmsouza/bucketkeep", tag = "v' README.md | grep -vq "tag = \"v$VERSION\""; then
-            echo "::error::README.md still pins an install tag other than v$VERSION"; exit 1
-          fi
-          grep -q "tag = \"v$VERSION\"" README.md || { echo "::error::README.md has no install tag to stamp"; exit 1; }
+          scripts/stamp-version.sh "$VERSION"
           mkdir -p stamp && cp Cargo.toml Cargo.lock README.md stamp/
       - run: cargo test --workspace --all-features
       - name: Build the artifacts
@@ -130,6 +121,8 @@ jobs:
   # Cargo.toml says what was released, and the README's install snippets name the new tag), then
   # the tag and the release together, with signed SLSA build provenance for every asset. Main only
   # fast-forwards: if it moved since the plan, nothing is written and the next night tries again.
+  # When main already carries the stamp (a `chore(release)` pull request put it there, because
+  # main's ruleset takes changes only through pull requests), that commit is tagged as it is.
   publish:
     needs: [plan, build]
     if: needs.plan.outputs.version != ''
@@ -169,10 +162,18 @@ jobs:
           tree=$(jq -n --arg b "$base_tree" --arg t "$toml" --arg l "$lock" --arg r "$readme" \
             '{base_tree: $b, tree: [{path: "Cargo.toml", mode: "100644", type: "blob", sha: $t}, {path: "Cargo.lock", mode: "100644", type: "blob", sha: $l}, {path: "README.md", mode: "100644", type: "blob", sha: $r}]}' \
             | gh api "repos/$GH_REPO/git/trees" --input - --jq .sha)
+          if [ "$tree" = "$base_tree" ]; then
+            echo "main already carries v$VERSION: tagging $SHA"
+            echo "commit=$SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           commit=$(jq -n --arg m "chore(release): v$VERSION" --arg t "$tree" --arg p "$SHA" \
             '{message: $m, tree: $t, parents: [$p]}' \
             | gh api "repos/$GH_REPO/git/commits" --input - --jq .sha)
-          gh api -X PATCH "repos/$GH_REPO/git/refs/heads/main" -f sha="$commit" -F force=false > /dev/null
+          if ! gh api -X PATCH "repos/$GH_REPO/git/refs/heads/main" -f sha="$commit" -F force=false > /dev/null; then
+            echo "::error::main did not take the release commit. Merge a pull request titled 'chore(release): v$VERSION' that runs scripts/stamp-version.sh $VERSION, then run this workflow again."
+            exit 1
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - name: Create the tag and the release
         env:

@@ -55,6 +55,10 @@ next-version:
 changelog:
     git cliff --unreleased
 
+# Stamp release VERSION into Cargo.toml, Cargo.lock and the README (for a chore(release) PR).
+stamp VERSION:
+    scripts/stamp-version.sh {{VERSION}}
+
 # The S3-compatibility tests against a throwaway VersityGW container.
 s3-compat:
     docker rm -f bucketkeep-s3 >/dev/null 2>&1 || true

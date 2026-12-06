@@ -44,3 +44,8 @@ becomes the commit. Every night, if `main` has a `feat`, `fix`, `perf`, `revert`
 commit since the last tag and CI passed on it, the `nightly` workflow picks the next SemVer
 version with git-cliff, writes the changelog, fast-forwards main with a `chore(release)` commit
 that stamps the version into `Cargo.toml`, tags that commit, and publishes the release.
+
+`main` takes changes only through pull requests, which can refuse the workflow's own commit. Then
+the run fails and says so: open a pull request titled `chore(release): vX.Y.Z` with the stamp
+(`just stamp X.Y.Z`, the version `just next-version` gives), merge it once CI passes, and run the
+`nightly` workflow again. Finding `main` already stamped, it tags that commit as it is.
