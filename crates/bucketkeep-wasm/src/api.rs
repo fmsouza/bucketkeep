@@ -850,6 +850,7 @@ impl Api {
                             ("platform", Value::from(c.info.platform.as_str())),
                             ("app_version", Value::from(c.info.app_version.as_str())),
                             ("last_seen_ms", Value::from(c.last_seen_ms)),
+                            ("reads_compressed", Value::from(c.reads_compressed)),
                         ])
                     })
                     .collect(),

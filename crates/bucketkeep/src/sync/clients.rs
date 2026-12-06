@@ -30,10 +30,14 @@ pub struct ClientRecord {
     pub info: ClientInfo,
     /// Server time of its last record write (milliseconds since the Unix epoch).
     pub last_seen_ms: u64,
+    /// Whether its engine reads compressed documents (0.4 and later say so in the record).
+    pub reads_compressed: bool,
 }
 
 const RECORD_FORMAT: u64 = 1;
 const CONTENT_TYPE: &str = "application/json";
+/// What a record lists under `reads` when its engine reads compressed documents.
+const READS_ZLIB: &str = "zlib";
 
 fn encode(info: &ClientInfo, last_seen_ms: u64) -> String {
     Value::object([
@@ -42,6 +46,7 @@ fn encode(info: &ClientInfo, last_seen_ms: u64) -> String {
         ("platform", Value::from(info.platform.as_str())),
         ("app_version", Value::from(info.app_version.as_str())),
         ("last_seen_ms", Value::from(last_seen_ms)),
+        ("reads", Value::Array(vec![Value::from(READS_ZLIB)])),
     ])
     .to_json()
 }
@@ -60,6 +65,10 @@ fn decode(id: ClientId, text: &str) -> Option<ClientRecord> {
             app_version: field("app_version")?,
         },
         last_seen_ms: v.get("last_seen_ms").and_then(Value::as_u64)?,
+        reads_compressed: v
+            .get("reads")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|x| x.as_str() == Some(READS_ZLIB))),
     })
 }
 
@@ -113,6 +122,22 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
             }
         }
         Ok(out)
+    }
+
+    /// Before a document is written with [`ReplicaOptions::compress`](super::ReplicaOptions) on:
+    /// find out whether every other client's record says its engine reads compressed documents.
+    /// An engine older than 0.4 would take one for damaged and, with `skip_damaged`, step over it
+    /// for good, so documents stay plain until then. Checked again before each write until every
+    /// client reads them, then trusted for the rest of this replica's life. A client that publishes
+    /// no record is not counted. A failed check writes plain documents this time.
+    pub(super) fn check_packing(&mut self) {
+        if !self.opts.compress || self.peers_read_packed {
+            return;
+        }
+        let me = self.client.clone();
+        self.peers_read_packed = self
+            .clients_inner()
+            .is_ok_and(|records| records.iter().all(|r| r.id == me || r.reads_compressed));
     }
 
     /// Remove this replica's own record. A later push writes it again while

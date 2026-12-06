@@ -187,6 +187,7 @@ impl<T: Transport, S: StateStore> Replica<T, S> {
         drop(snap);
         let size = text.len() as u64;
         self.say("compact", &snapshot_key, Phase::Compact, 0, Some(size));
+        self.check_packing();
         self.put_packed(&snapshot_key, text.as_bytes(), "application/json")?;
         self.say("compact", &snapshot_key, Phase::Compact, size, Some(size));
         drop(text);

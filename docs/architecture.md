@@ -74,7 +74,10 @@ a snapshot of a large state never needs one huge request: proxies cap request bo
 at 100 MB) and a long single PUT is the request most likely to outlast a read timeout. With
 `ReplicaOptions::compress` snapshots and journal entries are zlib-compressed before sealing and
 start with `BKZ1`; readers recognise that prefix (no JSON starts with it) and read plain and
-compressed documents alike. Blobs are never compressed or sniffed: their bytes are the user's.
+compressed documents alike. An older engine would take a compressed document for damaged (and,
+with `skip_damaged`, step over it for good), so each client record lists `"reads": ["zlib"]` and a
+replica writes plain documents until every other client's record says so. Blobs are never
+compressed or sniffed: their bytes are the user's.
 
 ## Local state and batching
 
