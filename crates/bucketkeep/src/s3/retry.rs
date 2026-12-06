@@ -33,6 +33,18 @@ fn mix(mut z: u64) -> u64 {
 }
 
 impl RetryPolicy {
+    /// For background work that should outlast a network blip, a proxy restart or a server
+    /// coming back up: 10 attempts, 1 s doubling to at most 30 s, so between about 75 s and
+    /// 150 s of waiting in all before a request is given up. The default (4 attempts, under a
+    /// second of waiting) suits calls someone is waiting on.
+    pub fn patient() -> Self {
+        Self {
+            max_attempts: 10,
+            base_delay_ms: 1_000,
+            max_delay_ms: 30_000,
+        }
+    }
+
     /// Delay after failed attempt `attempt` (1-based): `base * 2^(attempt-1)`, capped, then
     /// drawn from `[full/2, full]` by `seed` (seed 0 means no jitter).
     pub fn delay_ms(&self, attempt: u32, seed: u64) -> u64 {
@@ -100,6 +112,18 @@ impl Sleeper for ThreadSleeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rides_out_a_minute_long_outage_when_policy_is_patient() {
+        // Arrange
+        let p = RetryPolicy::patient();
+        // Act
+        let shortest: u64 = (1..p.max_attempts).map(|a| p.delay_ms(a, 0) / 2).sum();
+        let longest: u64 = (1..p.max_attempts).map(|a| p.delay_ms(a, 0)).sum();
+        // Assert
+        assert!(shortest >= 60_000, "waits only {shortest} ms in all");
+        assert!(longest <= 180_000, "waits up to {longest} ms in all");
+    }
 
     #[test]
     fn grows_delay_exponentially_when_attempts_increase() {
