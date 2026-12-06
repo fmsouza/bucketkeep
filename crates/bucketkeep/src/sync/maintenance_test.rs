@@ -851,3 +851,111 @@ fn round_trips_compressed_documents_when_encryption_is_on() {
     // Assert
     assert_eq!(b.get("f").unwrap(), b"secret");
 }
+
+fn open_on(
+    net: &Net,
+    id: &str,
+    opts: ReplicaOptions,
+    store: MemoryStateStore,
+) -> Replica<Server, MemoryStateStore> {
+    let config = Config::new(
+        id,
+        "http://127.0.0.1:9000",
+        "bkt",
+        Credentials::new("ak", "super-secret-key"),
+    )
+    .unwrap();
+    Replica::open(
+        S3Client::with_clock(config, net.server.clone(), net.clock.clone()),
+        opts,
+        store,
+    )
+    .unwrap()
+}
+
+/// Revisions in the state last saved to `store`.
+fn saved_revisions(store: &MemoryStateStore) -> usize {
+    let text = String::from_utf8(store.snapshot().unwrap()).unwrap();
+    crate::json::parse(&text)
+        .unwrap()
+        .get("revisions")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+fn is_snapshot_put(req: &crate::http::HttpRequest) -> bool {
+    req.method == Method::Put && req.url.path.contains("/snapshots/")
+}
+
+fn keep_one() -> CompactOptions {
+    CompactOptions {
+        retention: Retention {
+            keep_last: Some(1),
+            keep_newer_than_ms: None,
+        },
+    }
+}
+
+#[test]
+fn keeps_local_state_untouched_when_snapshot_upload_fails() {
+    // Arrange
+    let net = net();
+    let store = MemoryStateStore::new();
+    let mut a = open_on(&net, "a", small(), store.clone());
+    for i in 0..3u8 {
+        a.put(&format!("f{i}"), &[i], PutOptions::default())
+            .unwrap();
+        a.sync().unwrap();
+        a.put(&format!("f{i}"), &[i, i], PutOptions::default())
+            .unwrap();
+        a.sync().unwrap();
+    }
+    let before = saved_revisions(&store);
+    net.server.fail_next(
+        is_snapshot_put,
+        crate::adapter::Fault::Status(413, "EntityTooLarge"),
+    );
+    // Act
+    let out = a.compact(&keep_one());
+    // Assert
+    assert!(out.is_err(), "{out:?}");
+    assert_eq!(before, 6);
+    assert_eq!(
+        saved_revisions(&store),
+        before,
+        "a failed compaction pruned the state"
+    );
+    let retried = a.compact(&keep_one());
+    assert!(retried.is_ok(), "{retried:?}");
+    assert_eq!(saved_revisions(&store), 3);
+}
+
+#[test]
+fn reads_no_previous_snapshot_when_snapshot_upload_fails() {
+    // Arrange
+    let net = net();
+    let mut a = open_with(&net, "a", small());
+    a.put("f", b"1", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    a.compact(&CompactOptions::default()).unwrap();
+    a.put("g", b"2", PutOptions::default()).unwrap();
+    a.sync().unwrap();
+    net.server.clear_requests();
+    net.server.fail_next(
+        is_snapshot_put,
+        crate::adapter::Fault::Status(413, "EntityTooLarge"),
+    );
+    // Act
+    let out = a.compact(&CompactOptions::default());
+    // Assert
+    assert!(out.is_err(), "{out:?}");
+    let read_snapshots = net
+        .server
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Get && r.path.contains("/snapshots/"))
+        .count();
+    assert_eq!(read_snapshots, 0);
+}
