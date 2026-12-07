@@ -411,6 +411,35 @@ written to a temporary file and renamed into place, writes never go through a sy
 directory, and symlinks pointing out of the tree are not created. Apps that walk their own
 trees can use `sync::reconcile::plan` and `fs::apply` separately.
 
+## A local cache
+
+`bucketkeep::cache` keeps a folder of local copies within a byte budget when the bucket holds
+the originals. It is generic: you list your cached files as `Entry`s (key, path, size, last-used
+time, pinned), and decide per file whether it may go.
+
+```rust
+use bucketkeep::cache::{UsageRecord, plan, trim};
+use bucketkeep::time::SystemClock;
+
+let usage_file = Path::new("cache-usage.json");
+let mut usage = UsageRecord::load(usage_file);   // missing or damaged reads as empty
+usage.touch("photo-1", &SystemClock);            // when a file is opened
+
+let entries = usage.entries(files);              // (key, path, size) -> Entry
+let would_go = plan(&entries, budget);           // pure: least recently used first, never pinned
+let report = trim(&entries, budget, &mut usage, |e| {
+    // Your policy: Ok(()) to remove, Err(reason) to keep and try the next one.
+    if bucket_holds(&e.key) { Ok(()) } else { Err("not uploaded yet".into()) }
+});
+usage.save(usage_file, &SystemClock)?;
+```
+
+`trim` stops as soon as the total fits, removes a file only if it still has the size you listed
+(otherwise it keeps it and says why), counts a file that is already gone as removed, and forgets
+removed keys in the record. `trim_with_progress` also calls you before each entry. The record is
+one JSON file, replaced atomically. The planning and the record types build for WebAssembly;
+reading, saving and trimming are native only.
+
 ## Storage without an S3 endpoint
 
 A NAS share, an external disk or a folder another tool already syncs has no S3 endpoint. The

@@ -595,6 +595,68 @@ pub fn sync_tree<T: Transport, S: StateStore>(
     Ok(report)
 }
 
+/// What [`remove_file_of_size`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveOutcome {
+    /// The file had the expected size and is deleted.
+    Removed,
+    /// There was no file at the path.
+    Missing,
+    /// The file has another size (the one given) and was left alone.
+    SizeChanged(u64),
+}
+
+/// Delete the regular file at `path`, but only when it is `expected_len` bytes long.
+///
+/// A missing file is [`RemoveOutcome::Missing`]; a file of another size is left in place and
+/// reported. A directory or symlink at `path` is an error, never removed.
+pub fn remove_file_of_size(path: &Path, expected_len: u64) -> Result<RemoveOutcome> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RemoveOutcome::Missing),
+        Err(e) => return Err(io("stat", &e)),
+    };
+    if !meta.is_file() {
+        return Err(Error::Io("not a regular file".into()));
+    }
+    if meta.len() != expected_len {
+        return Ok(RemoveOutcome::SizeChanged(meta.len()));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(RemoveOutcome::Removed),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(RemoveOutcome::Missing),
+        Err(e) => Err(io("remove", &e)),
+    }
+}
+
+/// The bytes of the file at `path`, or `None` when it does not exist. A file longer than
+/// `max_bytes` is an error and is not read whole.
+pub fn read_file_capped(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    let f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io("open", &e)),
+    };
+    let mut out = Vec::new();
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| io("read", &e))?;
+    if out.len() as u64 > max_bytes {
+        return Err(Error::Io(format!("file is larger than {max_bytes} bytes")));
+    }
+    Ok(Some(out))
+}
+
+/// Replace the file at `path` with `data` atomically (temporary file beside it, flushed, then
+/// renamed), creating missing parent directories. `now_ms` names the temporary file and
+/// stamps the new file's modification time.
+pub fn write_file_atomic(path: &Path, data: &[u8], now_ms: u64) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| io("create directory", &e))?;
+    }
+    write_atomic(path, data, now_ms, None, now_ms).map_err(|e| io("write", &e))
+}
+
 #[cfg(test)]
 #[path = "fs_test.rs"]
 mod tests;
