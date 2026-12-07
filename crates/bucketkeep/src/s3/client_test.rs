@@ -49,7 +49,13 @@ fn does_not_retry_when_request_is_not_idempotent() {
         Fault::Status(500, "InternalError"),
     );
     // Act
-    let out = c.create_multipart_upload("k", &crate::s3::UploadOptions::default());
+    let out = c.raw(RawRequest {
+        method: Method::Post,
+        key: Some("k".into()),
+        query: vec![("uploads".into(), String::new())],
+        headers: Vec::new(),
+        body: Vec::new(),
+    });
     // Assert
     assert!(out.is_err());
     assert_eq!(server.requests().len(), 1);
