@@ -25,7 +25,7 @@ kept inside the bucket.
 
 ```toml
 [dependencies]
-bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.4.0" }
+bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.4.1" }
 ```
 
 The default `std-transport` feature brings `StdTransport` (and with it `ureq` and `rustls`). An
@@ -33,7 +33,7 @@ app that supplies its own `Transport` can leave all of that out:
 
 ```toml
 [dependencies]
-bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.4.0", default-features = false }
+bucketkeep = { git = "https://github.com/fmsouza/bucketkeep", tag = "v0.4.1", default-features = false }
 ```
 
 Every [release](https://github.com/fmsouza/bucketkeep/releases) carries the crate

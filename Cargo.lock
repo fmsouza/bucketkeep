@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "bucketkeep"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-credential-types",
  "aws-sigv4",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "bucketkeep-wasm"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bucketkeep",
 ]
