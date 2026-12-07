@@ -197,3 +197,110 @@ fn presigns_url_that_server_accepts_when_shared() {
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"hi");
 }
+
+/// The request that completes a multipart upload (`POST ?uploadId=`).
+fn is_completion(r: &crate::http::HttpRequest) -> bool {
+    r.method == crate::http::Method::Post && r.url.query.iter().any(|(k, _)| k == "uploadId")
+}
+
+/// The request that starts a multipart upload (`POST ?uploads`).
+fn is_creation(r: &crate::http::HttpRequest) -> bool {
+    r.method == crate::http::Method::Post && r.url.query.iter().any(|(k, _)| k == "uploads")
+}
+
+fn four_byte_parts() -> UploadOptions {
+    UploadOptions {
+        part_size: 4,
+        ..UploadOptions::default()
+    }
+}
+
+#[test]
+fn completes_upload_when_the_first_completion_attempt_is_dropped() {
+    // Arrange
+    let (mut c, server, _) = client();
+    server.set_min_part_size(4);
+    server.fail_next(is_completion, Fault::DropBeforeApply);
+    // Act
+    let out = c.upload("k", b"0123456789", &four_byte_parts());
+    // Assert
+    assert!(out.is_ok(), "{out:?}");
+    assert_eq!(
+        c.get_object(GetObject::new("k")).unwrap().body,
+        b"0123456789"
+    );
+}
+
+#[test]
+fn completes_upload_when_the_answer_to_completion_was_lost() {
+    // Arrange
+    let (mut c, server, _) = client();
+    server.set_min_part_size(4);
+    server.fail_next(is_completion, Fault::DropAfterApply);
+    // Act
+    let out = c.upload("k", b"0123456789", &four_byte_parts());
+    // Assert
+    let head = c.head_object("k").unwrap().unwrap();
+    assert_eq!(out.unwrap().etag, head.etag);
+    assert_eq!(
+        c.get_object(GetObject::new("k")).unwrap().body,
+        b"0123456789"
+    );
+}
+
+#[test]
+fn completes_create_only_upload_when_the_answer_to_completion_was_lost() {
+    // Arrange
+    let (mut c, server, _) = client();
+    server.set_min_part_size(4);
+    server.fail_next(is_completion, Fault::DropAfterApply);
+    let opts = UploadOptions {
+        if_none_match: Some("*".into()),
+        ..four_byte_parts()
+    };
+    // Act
+    let out = c.upload("k", b"0123456789", &opts);
+    // Assert
+    assert!(out.is_ok(), "{out:?}");
+}
+
+#[test]
+fn reports_missing_upload_when_completion_finds_it_gone_on_the_first_attempt() {
+    // Arrange
+    let (mut c, server, _) = client();
+    server.set_min_part_size(1);
+    c.put_object(crate::s3::PutObject::new("k", b"other".to_vec()))
+        .unwrap();
+    let id = c
+        .create_multipart_upload("k", &UploadOptions::default())
+        .unwrap();
+    let etag = c.upload_part("k", &id, 1, b"other".to_vec()).unwrap();
+    c.abort_multipart_upload("k", &id).unwrap();
+    // Act
+    let out = c.complete_multipart_upload(
+        "k",
+        &id,
+        &[CompletedPart {
+            part_number: 1,
+            etag,
+        }],
+    );
+    // Assert
+    assert!(matches!(out, Err(Error::NotFound(_))), "{out:?}");
+}
+
+#[test]
+fn starts_upload_when_the_answer_to_creation_was_lost() {
+    // Arrange
+    let (mut c, server, _) = client();
+    server.set_min_part_size(4);
+    server.fail_next(is_creation, Fault::DropAfterApply);
+    // Act
+    let out = c.upload("k", b"0123456789", &four_byte_parts());
+    // Assert
+    assert!(out.is_ok(), "{out:?}");
+    assert_eq!(
+        c.get_object(GetObject::new("k")).unwrap().body,
+        b"0123456789"
+    );
+}

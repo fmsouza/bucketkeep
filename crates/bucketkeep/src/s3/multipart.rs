@@ -1,11 +1,13 @@
 //! Multipart uploads, and `upload`, which picks single or multipart by size.
 
+use crate::crypto::md5::md5;
+use crate::encoding::hex;
 use crate::http::{HttpRequest, Method, Transport};
 use crate::time::Timestamp;
 use crate::xml::{self, Element};
 use crate::{Error, Result};
 
-use super::client::{Call, set_content_md5, set_header, validate_key};
+use super::client::{Call, Retry, set_content_md5, set_header, validate_key};
 use super::object::{parse_time, set_metadata, write_output};
 use super::{PutObject, PutObjectOutput, S3Client};
 
@@ -68,6 +70,20 @@ pub struct UploadInfo {
     pub initiated: Option<Timestamp>,
 }
 
+/// The ETag S3 gives an object joined from `parts`: the MD5 of their MD5s, then `-` and their
+/// count. `None` when a part's ETag is not a plain MD5 (encrypted uploads).
+fn multipart_etag(parts: &[CompletedPart]) -> Option<String> {
+    let mut digests = Vec::with_capacity(parts.len() * 16);
+    for p in parts {
+        let digest = hex::decode(p.etag.trim_matches('"')).ok()?;
+        if digest.len() != 16 {
+            return None;
+        }
+        digests.extend_from_slice(&digest);
+    }
+    Some(format!("{}-{}", hex::encode(&md5(&digests)), parts.len()))
+}
+
 fn check_part_number(n: u32) -> Result<()> {
     if (1..=MAX_PARTS as u32).contains(&n) {
         Ok(())
@@ -97,7 +113,10 @@ impl<T: Transport> S3Client<T> {
             set_header(&mut req, "content-type", ct)?;
         }
         set_metadata(&mut req, &opts.metadata)?;
-        let resp = self.execute(Call::new("CreateMultipartUpload", key, req))?;
+        let mut call = Call::new("CreateMultipartUpload", key, req);
+        // a repeat after a lost answer leaves at most an upload with no parts behind
+        call.retry = Retry::Safe;
+        let resp = self.execute(call)?;
         xml::parse(&resp.body)?
             .child_text("UploadId")
             .filter(|id| !id.is_empty())
@@ -199,6 +218,7 @@ impl<T: Transport> S3Client<T> {
         upload_id: &str,
         parts: &[CompletedPart],
         if_none_match: Option<&str>,
+        body: Option<&[u8]>,
     ) -> Result<PutObjectOutput> {
         if parts.is_empty() {
             return Err(Error::invalid("parts", "at least one part is required"));
@@ -220,7 +240,16 @@ impl<T: Transport> S3Client<T> {
         }
         let mut call = Call::new("CompleteMultipartUpload", key, req);
         call.error_in_body = true;
-        let resp = self.execute(call)?;
+        // a repeat after a lost answer finds the upload gone (or, create-only, the key taken):
+        // `completed_earlier` tells that apart from a real failure
+        call.retry = Retry::Safe;
+        let resp = match self.execute(call) {
+            Ok(resp) => resp,
+            Err(e @ (Error::NotFound(_) | Error::Precondition)) if self.last_attempts() > 1 => {
+                return self.completed_earlier(key, parts, body).ok_or(e);
+            }
+            Err(e) => return Err(e),
+        };
         let mut out = write_output(&resp);
         if let Some(etag) = xml::parse(&resp.body)?.child_text("ETag") {
             out.etag = etag;
@@ -235,7 +264,26 @@ impl<T: Transport> S3Client<T> {
         upload_id: &str,
         parts: &[CompletedPart],
     ) -> Result<PutObjectOutput> {
-        self.complete(key, upload_id, parts, None)
+        self.complete(key, upload_id, parts, None, None)
+    }
+
+    /// The object an earlier attempt of this completion wrote at `key`, when its ETag is the
+    /// one these parts make: S3's MD5 of the parts' MD5s and their count, or the MD5 of the
+    /// whole body (servers that store the joined object whole) when the body is at hand.
+    fn completed_earlier(
+        &mut self,
+        key: &str,
+        parts: &[CompletedPart],
+        body: Option<&[u8]>,
+    ) -> Option<PutObjectOutput> {
+        let head = self.head_object(key).ok().flatten()?;
+        let found = head.etag.trim_matches('"');
+        let ours = multipart_etag(parts).as_deref() == Some(found)
+            || body.is_some_and(|b| hex::encode(&md5(b)) == found);
+        ours.then_some(PutObjectOutput {
+            etag: head.etag,
+            version_id: head.version_id,
+        })
     }
 
     /// Abandon an upload and free its parts.
@@ -337,7 +385,7 @@ impl<T: Transport> S3Client<T> {
                 etag,
             });
         }
-        self.complete(key, id, &parts, opts.if_none_match.as_deref())
+        self.complete(key, id, &parts, opts.if_none_match.as_deref(), Some(body))
     }
 }
 

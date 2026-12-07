@@ -105,6 +105,8 @@ pub struct S3Client<T: Transport> {
     /// Correction applied to the signing time after the server reports clock skew.
     skew_ms: i64,
     calls: u64,
+    /// Attempts the last call through [`S3Client::execute`] took.
+    attempts: u32,
     call: CallOptions,
 }
 
@@ -234,6 +236,7 @@ impl<T: Transport> S3Client<T> {
             server_time: None,
             skew_ms: 0,
             calls: 0,
+            attempts: 0,
             call: CallOptions::default(),
         }
     }
@@ -443,6 +446,12 @@ impl<T: Transport> S3Client<T> {
         }
     }
 
+    /// Attempts the last call took: more than one means an earlier attempt may have been
+    /// applied even though its answer never came.
+    pub(crate) fn last_attempts(&self) -> u32 {
+        self.attempts
+    }
+
     /// Sign, send, retry and map one call.
     pub(crate) fn execute(&mut self, call: Call) -> Result<HttpResponse> {
         self.call.cancel.check()?;
@@ -465,6 +474,7 @@ impl<T: Transport> S3Client<T> {
         let mut attempt = 0;
         loop {
             attempt += 1;
+            self.attempts = attempt;
             self.call.cancel.check()?;
             let mut req = call.req.clone();
             self.sign(&mut req)?;
