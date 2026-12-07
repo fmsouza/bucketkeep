@@ -4,7 +4,7 @@ members = ["crates/bucketkeep", "crates/bucketkeep-wasm"]
 default-members = ["crates/bucketkeep"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ categories = ["filesystem", "network-programming", "wasm"]
 # Every external crate is declared here, once, and must be on the reviewed list in
 # lanekeep/rules/approved-dependencies.rule.ts.
 [workspace.dependencies]
-bucketkeep = { version = "0.4.0", path = "crates/bucketkeep", default-features = false }
+bucketkeep = { version = "0.4.1", path = "crates/bucketkeep", default-features = false }
 # Crypto (RustCrypto).
 sha2 = { version = "0.11", default-features = false }
 hmac = { version = "0.13", default-features = false }
