@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adapter;
+pub mod cache;
 pub mod crypto;
 pub mod encoding;
 mod error;

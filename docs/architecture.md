@@ -18,7 +18,8 @@ inside WebAssembly where the host provides both.
 | HTTP | `http` | Request/response model, URL, header map, `Transport` trait, native HTTP/1.1 and HTTPS client over `ureq` (feature `std-transport`, default-on; `--no-default-features` leaves only the sans-IO core and `Transport`). |
 | S3 | `sigv4`, `s3` | SigV4 signing and presigning through `aws-sigv4`; typed operations; retry with skew correction (`TransportKind` says which transport failures retry); progress and cancellation on every call; raw escape hatch. |
 | Sync | `sync` | Revisions and per-client journals, HLC ordering, fold into heads, conflict policies, replica, snapshots and compaction, GC, leases, shared client metadata, operation log, envelope encryption, three-way reconcile. |
-| Local trees | `fs` | Native only: scan, apply, `sync_tree`. |
+| Local trees | `fs` | Native only: scan, apply, `sync_tree`; the file helpers `cache` uses (capped read, atomic write, size-checked remove). |
+| Local cache | `cache` | Byte budget, last-used record (JSON) and least-recently-used trim with a caller-supplied safety check. The plan and record types are portable; file work is native only. |
 | S3 adapter | `adapter` | `S3Adapter<B: ObjectBackend>`: a `Transport` that answers S3 requests from storage that is not an S3 server (`DirBackend`: a folder; `MemBackend` behind `testing::MemoryS3`). |
 | WASM | `bucketkeep-wasm` | JSON ops (`api.rs`) behind a four-function ABI (`abi.rs`). |
 
